@@ -194,6 +194,8 @@ When the battery voltage drops below the configured threshold, power is graduall
 # Bluetooth Connectivity
 AxxBeam includes a Microchip **RN4871** BLE module connected via UART at 115200 baud. It supports wireless firmware updates (`__OTA__` command triggers DFU mode), remote button control (`__LONGPRESS__`, `__SHORTPRESS__`), version query (`__VERSION__`), and live telemetry broadcast every 500 ms. An Android app is available for control and status monitoring.
 
+The module is provisioned automatically at power-on: the firmware factory-resets it, sets the advertised device name (`AxxBeam_XXXX`, where `XXXX` derives from the module's MAC address) and enables the Device Information and Transparent UART services. Every configuration step is verified against the module's response. On success the status LED blinks 5 times and provisioning never runs again; if any step fails, the status LED blinks 3 times slowly and provisioning is retried at the next power-on.
+
 # SOS Mode
 During normal RUN operation, holding the button for **4 seconds** activates SOS mode. The main LEDs will flash the international Morse code distress signal ( `...---...` ) at 90% power, repeating continuously. A short press exits SOS mode and returns to normal RUN operation. A long press turns the lamp off.
 

@@ -161,6 +161,13 @@
 /* Health log storage */
 #define HEALTH_MAGIC 0x48501001U
 
+/* Boot flags page (FLASH_USER_FIRST_START_ADDR). Word 0: first-boot init
+ * done. Word 1: RN4870/71 setup verified end-to-end. Both words live in
+ * the same flash page and must always be written together: a page write
+ * erases the whole page first. */
+#define FIRST_BOOT_MAGIC 0xAAAAAAAAU
+#define BLE_SETUP_DONE_MAGIC 0xB1E5E701U
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -1172,94 +1179,136 @@ void debugPrintTRIO(UART_HandleTypeDef *huart, char _out1[], char _out2[], char 
 	debugPrint(huart, _out3);
 }
 
-//Commands for initializing RN4870/71 Bluetooth module
-void setup_BLE_module(){
-	WATCHDOG_KICK();
-	HAL_Delay(500);
-	blink_statusLED(1,300); // one blink
-	debugPrintDUO(&huart2,"SEND: ", "$$$\n");
-	debugPrint(&huart1,"$$$");// Enter Command Mode
+/* Response-driven driver for the Microchip RN4870/71 configuration.
+ *
+ * The module answers every command (AOK/ERR, a CMD> prompt on entering
+ * command mode, a %REBOOT% status string when a reboot finished), and the
+ * user guide forbids sending a command before the previous response has
+ * arrived. Setup therefore polls the UART for the expected token instead
+ * of sleeping fixed delays and hoping; the byte-wise RX interrupt is
+ * suspended while a setup sequence owns the UART. */
 
-	WATCHDOG_KICK();
-	HAL_Delay(500);
-	blink_statusLED(1,300); // one blink
-	debugPrintDUO(&huart2,"SEND: ", "SF, 1\n");
-	debugPrintln(&huart1,"SF,1");// Factory reset
-
-	WATCHDOG_KICK();
-	HAL_Delay(500);
-	blink_statusLED(1,300); // one blink
-	debugPrintDUO(&huart2,"SEND: ", "$$$\n");
-	debugPrint(&huart1,"$$$");// Enter Command Mode
-
-	WATCHDOG_KICK();
-	HAL_Delay(500);
-	blink_statusLED(1,300); // one blink
-	debugPrintDUO(&huart2,"SEND: ", "V\n");
-	debugPrintln(&huart1,"V");// Get version
-
-	WATCHDOG_KICK();
-	HAL_Delay(500);
-	blink_statusLED(1,300); // one blink
-	debugPrintDUO(&huart2,"SEND: ", "S:,0000,010077777777\n");// Set MAC Address to 777777770001
-	debugPrintln(&huart1,"S:,0000,010077777777");// Get version
-
-	WATCHDOG_KICK();
-	HAL_Delay(500);
-	blink_statusLED(1,300); // one blink
-	debugPrintDUO(&huart2,"SEND: ", "S-,AxxNNN\n");
-	debugPrintln(&huart1,"S-,AxxBeam");// Set Device Name
-
-	//HAL_Delay(1000);
-	//blink_statusLED(1,300); // one blink
-	//debugPrintDUO(&huart2,"SEND: ", "SA,3\n");
-	//debugPrintln(&huart1,"SA,1");// Set Authentication method
-	//HAL_Delay(1000);
-	//blink_statusLED(1,300); // one blink
-	//debugPrintDUO(&huart2,"SEND: ", "SP,123456\n");
-	//debugPrintln(&huart1,"SP,123456");// Set Security Pin
-
-	WATCHDOG_KICK();
-	HAL_Delay(500);
-	blink_statusLED(1,300); // one blink
-	debugPrintDUO(&huart2,"SEND: ", "SS,C0\n");
-	debugPrintln(&huart1,"SS,C0");// Support Device Info and UART Transparent services
-
-
-	WATCHDOG_KICK();
-	HAL_Delay(500);
-	blink_statusLED(1,300); // one blink
-	debugPrintDUO(&huart2,"SEND: ", "SB,03,01,02,00\n");// 115200, even parity
-	debugPrintln(&huart1,"SB,03,01,02,00");// 115200, even parity
-
-	WATCHDOG_KICK();
-	HAL_Delay(500);
-	blink_statusLED(1,300); // one blink
-	debugPrintDUO(&huart2,"SEND: ", "R,1\n");
-	debugPrintln(&huart1,"R,1");// Reboot device for configuration to take effect
-
-	blink_statusLED(5,100); // 5 blinks
-}
-void factory_reset_BLE_module(){
-	WATCHDOG_KICK();
-	HAL_Delay(2000);
-	blink_statusLED(1,300); // one blink
-	debugPrintDUO(&huart2,"SEND: ", "$$$\n");
-	debugPrint(&huart1,"$$$");// Enter Command Mode
-	WATCHDOG_KICK();
-	HAL_Delay(2000);
-	blink_statusLED(1,300); // one blink
-	debugPrintDUO(&huart2,"SEND: ", "SF, 1\n");
-	debugPrintln(&huart1,"SF,1");// Factory reset
-	WATCHDOG_KICK();
-	HAL_Delay(2000);
-}
-// Reset up Microchip RN4870/71 BLE
+// Hard-reset the Microchip RN4870/71 BLE (MODE high = application mode)
 void BLE_reset(){
 	HAL_GPIO_WritePin(GPIOA, BLE_MODE_Pin, GPIO_PIN_SET);
 	HAL_GPIO_WritePin(GPIOA, BLE_RST_Pin, GPIO_PIN_RESET);
 	HAL_Delay(200);
 	HAL_GPIO_WritePin(GPIOA, BLE_RST_Pin, GPIO_PIN_SET);
+}
+
+/* Read the BLE UART until `token` is seen or `timeout_ms` passed. Received
+ * bytes are echoed on the debug UART. Returns 1 on match, 0 on timeout. */
+int BLE_wait_for(const char *token, uint32_t timeout_ms){
+	uint32_t start = HAL_GetTick();
+	size_t match = 0;
+	size_t len = strlen(token);
+	uint8_t c;
+
+	while ((HAL_GetTick() - start) < timeout_ms){
+		WATCHDOG_KICK();
+		if (HAL_UART_Receive(&huart1, &c, 1, 10) != HAL_OK){
+			continue;
+		}
+		HAL_UART_Transmit(&huart2, &c, 1, UART_TX_TIMEOUT_MS); // echo module output
+		if ((char)c == token[match]){
+			match++;
+			if (match == len){
+				return 1;
+			}
+		}
+		else{
+			/* Restart the match. Only correct for tokens without repeated
+			   prefixes (holds for CMD>, AOK, %REBOOT%): a token like "AAB"
+			   would need a full prefix-function fallback. */
+			match = ((char)c == token[0]) ? 1 : 0;
+		}
+	}
+	debugPrintTRIO(&huart2, "BLE: timeout waiting for ", (char *)token, "\r\n");
+	return 0;
+}
+
+/* Send one CR-terminated command and wait for the expected response. */
+int BLE_command(const char *cmd, const char *expect, uint32_t timeout_ms){
+	debugPrintTRIO(&huart2, "SEND: ", (char *)cmd, "\r\n");
+	debugPrint(&huart1, (char *)cmd);
+	debugPrint(&huart1, "\r"); // commands end with CR, no LF
+	return BLE_wait_for(expect, timeout_ms);
+}
+
+/* Enter command mode. The $$$ escape sequence requires 100 ms of UART
+ * silence before the first '$' and takes no CR; the module prompts CMD>
+ * once command mode is active. */
+int BLE_enter_command_mode(){
+	HAL_Delay(200);
+	debugPrintDUO(&huart2, "SEND: ", "$$$\r\n");
+	debugPrint(&huart1, "$$$");
+	return BLE_wait_for("CMD>", 1000);
+}
+
+/* Configure the RN4870/71, verifying every response. Returns 1 when the
+ * whole sequence was acknowledged by the module, 0 on any timeout (the
+ * caller decides whether to persist the result or retry next boot).
+ *
+ * The module advertises with its factory MAC address; the app identifies
+ * the lamp by the serialized device name (AxxBeam_XXXX), not by address. */
+int setup_BLE_module(){
+	int ok = 1;
+
+	/* Take the UART back from the byte-wise RX interrupt; setup owns it.
+	   Re-armed before returning. */
+	HAL_UART_AbortReceive(&huart1);
+	__HAL_UART_CLEAR_FLAG(&huart1, UART_CLEAR_OREF);
+
+	/* Hard-reset the module so setup starts from a known state. A missed
+	   boot banner is not fatal: the CMD> prompt below is the real check. */
+	BLE_reset();
+	BLE_wait_for("%REBOOT%", 3000);
+	blink_statusLED(1,300); // one blink
+
+	/* Factory reset first so nothing from an earlier (possibly
+	   interrupted) setup survives. SF,1 reboots the module immediately. */
+	ok = ok && BLE_enter_command_mode();
+	ok = ok && BLE_command("SF,1", "%REBOOT%", 5000);
+
+	/* Back on factory defaults: UART is 115200 8N1 (module default,
+	   matches MX_USART1_UART_Init) and no services are enabled yet. */
+	ok = ok && BLE_enter_command_mode();
+	ok = ok && BLE_command("S-,AxxBeam", "AOK", 1000);// Device name AxxBeam_XXXX
+	ok = ok && BLE_command("SS,C0", "AOK", 1000);// Device Info + UART Transparent services
+	ok = ok && BLE_command("R,1", "%REBOOT%", 5000);// Reboot to apply settings
+
+	if (ok){
+		blink_statusLED(5,100); // 5 blinks: BLE module configured
+	}
+	else{
+		/* 3 slow blinks: BLE setup failed, retried next boot. Distinct from
+		   the 10 rapid flashes that mark entering/leaving programming mode. */
+		blink_statusLED(3,600);
+	}
+
+	/* Discard anything still in the receiver before handing the UART back
+	   to the byte-wise interrupt: a byte arriving during the blink above
+	   would otherwise raise ORE on the first received byte. */
+	__HAL_UART_SEND_REQ(&huart1, UART_RXDATA_FLUSH_REQUEST);
+	__HAL_UART_CLEAR_FLAG(&huart1, UART_CLEAR_OREF);
+	HAL_UART_Receive_IT(&huart1, &byte, 1);
+	return ok;
+}
+
+int factory_reset_BLE_module(){
+	HAL_UART_AbortReceive(&huart1);
+	__HAL_UART_CLEAR_FLAG(&huart1, UART_CLEAR_OREF);
+
+	BLE_reset();
+	BLE_wait_for("%REBOOT%", 3000);
+
+	int ok = BLE_enter_command_mode();
+	ok = ok && BLE_command("SF,1", "%REBOOT%", 5000);
+
+	__HAL_UART_SEND_REQ(&huart1, UART_RXDATA_FLUSH_REQUEST);
+	__HAL_UART_CLEAR_FLAG(&huart1, UART_CLEAR_OREF);
+	HAL_UART_Receive_IT(&huart1, &byte, 1);
+	return ok;
 }
 
 void jump2STinternalBootloader(void){
@@ -1400,24 +1449,31 @@ int main(void)
 	health.boot_count++;
 	health_dirty = 1;
 
-  	// First boot after full chip erase?
-  	Flash_Read_Data(FLASH_USER_FIRST_START_ADDR, Flash_Rx_Data, 1);
+  	// First boot after full chip erase, and BLE provisioning state
+  	Flash_Read_Data(FLASH_USER_FIRST_START_ADDR, Flash_Rx_Data, 2);
+  	uint8_t first_boot = (Flash_Rx_Data[0] != FIRST_BOOT_MAGIC);
+  	uint8_t ble_configured = (Flash_Rx_Data[1] == BLE_SETUP_DONE_MAGIC);
 
 	// If first boot
-  	if(Flash_Rx_Data[0] != 0xAAAAAAAA){
+  	if(first_boot){
 
   		settings_save(settings_data_default);
 
-  		uint32_t data_first_boot[] = {0xAAAAAAAA};
-  		Flash_Write_Data(FLASH_USER_FIRST_START_ADDR, (uint32_t *)data_first_boot, 1);
   		uint32_t data_last_power[] = {0x00000000};
   		Flash_Write_Data(FLASH_USER_LAST_POWER_ADDR, (uint32_t *)data_last_power, 1);
+  	}
 
-  		// Set up Microchip RN4870/71 BLE
-  		BLE_reset();
-  		WATCHDOG_KICK();
-  		HAL_Delay(4000);
-  		setup_BLE_module();
+  	/* Set up the Microchip RN4870/71 BLE module. The done-flag is only
+  	   persisted after a fully acknowledged setup, so a unit interrupted
+  	   mid-provisioning (power pulled, watchdog) retries on the next boot
+  	   instead of staying half-configured forever. */
+  	if(first_boot || !ble_configured){
+  		ble_configured = setup_BLE_module();
+  		if (first_boot || ble_configured){
+  			uint32_t boot_flags[] = {FIRST_BOOT_MAGIC,
+  					ble_configured ? BLE_SETUP_DONE_MAGIC : 0x00000000};
+  			Flash_Write_Data(FLASH_USER_FIRST_START_ADDR, boot_flags, 2);
+  		}
   	}
 
 
