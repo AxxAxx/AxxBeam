@@ -8,6 +8,9 @@ on:
 # reported by the firmware over BLE (__VERSION__) so the app can compare the
 # lamp's running version against the latest published release.
 
+permissions:
+  contents: write   # required for action-gh-release to create/update the release
+
 jobs:
   build:
     runs-on: ubuntu-latest
