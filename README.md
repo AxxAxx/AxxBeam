@@ -58,7 +58,7 @@ The hardware is built around the [STM32G431KBU6](https://www.st.com/en/microcont
 | **Cable** | 500 mm, 4.7 mm diameter, Anderson PowerPole 45 connector |
 | **Mount** | GoPro-style + M4 threaded holes |
 | **Light levels** | 5%, 50%, 100% (configurable) |
-| **Firmware version** | 4.0 |
+| **Firmware version** | 4.3 |
 
 # Photometric Test Results
 AxxBeam has been independently tested by [OliNo Labs](https://www.olino.org) (test number 20260304.001, issued 2026-04-03). The photometric data is available in both [IES](./other/Axel-Axxbeam.IES) and [EULUMDAT/LDT](./other/Axel-Axxbeam_eulumdat.ldt) formats.
@@ -110,6 +110,8 @@ The firmware is written in C for the STM32G431KBU6 using STM32CubeIDE and the ST
 
 # Programming Interface (Settings Menu)
 AxxBeam uses a **blink-based programming interface** operated with a single magnetic switch. All settings are stored in non-volatile flash memory.
+
+Since firmware **4.2** every setting can also be changed from the **Android app** (Settings tab) over Bluetooth — see [Bluetooth Connectivity](#bluetooth-connectivity). The blink menu remains fully functional; both interfaces edit the same stored settings.
 
 ## How to enter settings
 1. Hold the button while plugging in power to enter programming mode.
@@ -192,25 +194,55 @@ AxxBeam continuously monitors PCB temperature and input voltage. When the temper
 When the battery voltage drops below the configured threshold, power is gradually reduced to extend runtime while keeping a minimum of 5% output. If the bus voltage drops below 7V, the lamp latches off until voltage recovers above 7.5V. During low-voltage limiting, the status LED blinks to alert the rider.
 
 # Bluetooth Connectivity
-AxxBeam includes a Microchip **RN4871** BLE module connected via UART at 115200 baud. It supports wireless firmware updates (`__OTA__` command triggers DFU mode), remote button control (`__LONGPRESS__`, `__SHORTPRESS__`), version query (`__VERSION__`), and live telemetry broadcast every 500 ms. An Android app is available for control and status monitoring.
+AxxBeam includes a Microchip **RN4871** BLE module connected via UART at 115200 baud. It supports over-the-air firmware updates (`__OTA__` restarts into the resident bootloader — see [Firmware Update](#firmware-update)), remote button control (`__LONGPRESS__`, `__SHORTPRESS__`), version query (`__VERSION__`), a health log query (`__HEALTH__`), remote settings management, and live telemetry broadcast every 500 ms. An Android app is available for control, status monitoring, settings and firmware updates.
+
+## Settings over BLE (firmware 4.2+)
+All settings can be read and written over the transparent UART link with line-based commands:
+
+| Command | Reply |
+|---------|-------|
+| `__GETSET__` | `SETTINGS:a,b,c,d,e,f` — the current settings |
+| `__SET__:a,b,c,d,e,f` | `SETOK:a,b,c,d,e,f` on success, `SETERR:<PARSE\|RANGE\|SAVE>` on failure |
+
+The values `a`–`e` use the same option numbering as the blink menu (power modes, power source, start-up sequence, remember last power, idle indicator LED). Value `f` is the **SOS gesture** setting (`1` = enabled, `2` = disabled) which is only reachable from the app. A `__SET__` command is validated, written to CRC-protected flash, read back, and applied immediately without a reboot; the `SETOK` reply always contains the values actually read back from flash, so the app can verify the write end-to-end. On any error nothing is changed.
 
 The module is provisioned automatically at power-on: the firmware factory-resets it, sets the advertised device name (`AxxBeam_XXXX`, where `XXXX` derives from the module's MAC address) and enables the Device Information and Transparent UART services. Every configuration step is verified against the module's response. On success the status LED blinks 5 times and provisioning never runs again; if any step fails, the status LED blinks 3 times slowly and provisioning is retried at the next power-on.
 
 # SOS Mode
 During normal RUN operation, holding the button for **4 seconds** activates SOS mode. The main LEDs will flash the international Morse code distress signal ( `...---...` ) at 90% power, repeating continuously. A short press exits SOS mode and returns to normal RUN operation. A long press turns the lamp off.
 
+The 4-second gesture can be disabled from the Android app (Settings tab) if there is a risk of triggering it by accident. Disabling the gesture does not stop an SOS beacon that is already active — a long press does.
+
 # Firmware Update
-Flashing or updating the firmware on the STM32 MCU can be done in two ways:
 
-## SWD programmer
-1. Download the latest `AxxBeam.bin` from Releases.
-2. Connect an SWD programmer (e.g. STLINK-V3MINIE) to the TC2030 header with GND, 3.3V, NRST, SWCLK and SWDIO.
-3. Use [STM32CubeProgrammer](https://www.st.com/en/development-tools/stm32cubeprog.html) to flash the binary.
+Since firmware **4.3** the lamp carries a small resident **bootloader** (flash pages 0–7,
+write-protected) that lets the Android app update the firmware over Bluetooth, safely: an
+interrupted or corrupt update can never brick the lamp — the bootloader keeps the previous
+image marked invalid until a complete, CRC-verified image is received, and otherwise stays in
+update mode waiting for a good one. Holding the button while powering on always forces update
+mode, so even a valid-but-broken image is recoverable over BLE without opening the lamp.
 
-## Wireless (BLE OTA)
-1. Connect to AxxBeam via the Android app or a BLE terminal.
-2. Send the `__OTA__` command. The MCU will enter the STM32 internal bootloader (DFU mode).
-3. Flash the firmware via USB DFU using STM32CubeProgrammer.
+Releases are built automatically by GitHub Actions (`.github/workflows`) and attach two files:
+`AxxBeam-<ver>.bin` (the application image the app flashes over BLE) and
+`AxxBeam-<ver>-full.bin` (bootloader + app + marker, for the one-time SWD first install).
+
+## Over-the-air (Android app) — normal updates
+1. Open the app, connect to the lamp, open the **Firmware** tab.
+2. Tap **Check for updates**. The app reads the lamp's version and the latest GitHub release.
+3. If newer, tap **Update now**. The app downloads the `.bin` and flashes it over BLE; keep
+   the lamp powered and the phone close. The lamp reboots into the new firmware and the app
+   confirms the new version.
+
+## First install / recovery (SWD, one-time per lamp)
+Lamps built before 4.3 (monolithic image at 0x08000000) must have the bootloader installed
+once over SWD; after that all updates are OTA.
+1. Download `AxxBeam-<ver>-full.bin` from Releases.
+2. Connect an SWD programmer (e.g. STLINK-V3MINIE) to the TC2030 header (GND, 3.3V, NRST,
+   SWCLK, SWDIO).
+3. With [STM32CubeProgrammer](https://www.st.com/en/development-tools/stm32cubeprog.html),
+   flash it at address `0x08000000` (user settings/health in pages 60–63 are preserved).
+4. In the Option Bytes tab, write-protect the bootloader: set `WRP1A` to pages 0–7
+   (`WRP1A_STRT=0`, `WRP1A_END=7`) and Apply. This is a one-time step.
 
 ![AxxBeam_mud](./images/AxxBeam_in_mud.jpg)
 

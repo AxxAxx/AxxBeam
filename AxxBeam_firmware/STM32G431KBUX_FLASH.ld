@@ -42,10 +42,16 @@ _Min_Heap_Size = 0x200; /* required amount of heap */
 _Min_Stack_Size = 0x400; /* required amount of stack */
 
 /* Memories definition */
+/* The application runs above the bootloader. Flash layout (see bl_layout.h):
+ *   0x08000000 bootloader (pages 0-7, 16K)
+ *   0x08004000 application (pages 8-58, 102K)   <-- this image
+ *   0x0801D800 app metadata (page 59)           managed by the bootloader
+ *   0x0801E000 user data    (pages 60-63)       health/flags/settings/last power
+ */
 MEMORY
 {
   RAM    (xrw)    : ORIGIN = 0x20000000,   LENGTH = 32K
-  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 128K
+  FLASH    (rx)    : ORIGIN = 0x08004000,   LENGTH = 0x19800
 }
 
 /* Sections */

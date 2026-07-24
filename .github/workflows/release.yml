@@ -1,0 +1,53 @@
+name: Build and Release Firmware
+
+on:
+  push:
+    tags: ['v*']
+
+# The tag (e.g. v4.3) is the firmware version. It must match the major.minor
+# reported by the firmware over BLE (__VERSION__) so the app can compare the
+# lamp's running version against the latest published release.
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Install ARM GCC toolchain
+      uses: carlosperate/arm-none-eabi-gcc-action@v1
+      with:
+        release: '13.3.Rel1'
+
+    - name: Build application firmware
+      run: make -C AxxBeam_firmware -j$(nproc)
+
+    - name: Build bootloader
+      run: make -C AxxBeam_bootloader -j$(nproc)
+
+    - name: Report firmware sizes
+      run: |
+        arm-none-eabi-size AxxBeam_firmware/build/AxxBeam.elf
+        arm-none-eabi-size AxxBeam_bootloader/build/AxxBeam_bootloader.elf
+
+    - name: Package OTA and full (SWD) images
+      run: |
+        python3 tools/mkfirmware.py \
+          --bootloader AxxBeam_bootloader/build/AxxBeam_bootloader.bin \
+          --app AxxBeam_firmware/build/AxxBeam.bin \
+          --version ${GITHUB_REF_NAME} --outdir .
+        cp AxxBeam_firmware/build/AxxBeam.elf AxxBeam-${GITHUB_REF_NAME}.elf
+
+    - name: Create GitHub Release
+      uses: softprops/action-gh-release@v2
+      with:
+        # AxxBeam-<tag>.bin       -> OTA image the app flashes over BLE
+        # AxxBeam-<tag>-full.bin  -> bootloader+app+marker, SWD first install
+        files: |
+          AxxBeam-*.bin
+          AxxBeam-*.elf
+        generate_release_notes: true
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

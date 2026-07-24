@@ -97,6 +97,33 @@
 *		2 BLINK: Reset all parameters to Default?  NO
 *
 *	7 BLINK (Version info)
+*
+*
+* 	+-----------------------------------+
+* 	|   AxxBeam BLE Interface           |
+* 	+-----------------------------------+
+*	Line-based commands over the transparent UART BLE service (lines end
+*	with CR or LF). Used by the AxxBeam Android app.
+*
+*	__SHORTPRESS__          Acts as a short button press
+*	__LONGPRESS__           Acts as a long button press
+*	__VERSION__             Reply: "AxxBeam Version: <major>.<minor>"
+*	__HEALTH__              Reply: one line with the health log
+*	__OTA__                 Reset into the resident bootloader for a BLE firmware update
+*	__GETSET__              Reply: "SETTINGS:a,b,c,d,e,f" (current settings)
+*	__SET__:a,b,c,d,e,f     Validate, save to flash and apply the settings
+*	                        immediately (no reboot). Reply: "SETOK:..." with
+*	                        the values read back from flash after saving, or
+*	                        "SETERR:<PARSE|RANGE|SAVE>" and nothing changed.
+*
+*	Settings word layout (a..f above; a..e use the blink menu numbering):
+*	[0] Power modes (1-7)          [1] Power source (1-4)
+*	[2] Start-up sequence (1-2)    [3] Remember last power setting (1-3)
+*	[4] Idle indicator LED (1-3)   [5] SOS gesture on 4 s button hold
+*	                                   (1=enabled, 2=disabled; app-only
+*	                                   setting, not in the blink menu. 0 in
+*	                                   settings saved by older firmware and
+*	                                   means enabled.)
 */
 
 /* USER CODE END Header */
@@ -132,7 +159,18 @@
 /* Magic value in a backup register requesting a jump to the ROM bootloader
  * on the next boot, before the watchdog is started (the IWDG would reset
  * the bootloader in the middle of an OTA flash otherwise). */
-#define BOOTLOADER_REQUEST_MAGIC 0xB007ACCEU
+/* Hand-off to the resident AxxBeam bootloader (flash pages 0-7) for an OTA
+ * update. On __OTA__ the app writes this magic to backup register 0 and resets;
+ * the bootloader, which runs first on every boot, sees it and enters OTA-receive
+ * mode. Backup register 1 is a boot-attempt counter the bootloader uses to trap
+ * a boot-looping image; the app clears it once it is running. These values MUST
+ * match AxxBeam_bootloader/bl_layout.h. */
+#define OTA_REQUEST_MAGIC     0x07A00007U
+#define BKP_BOOT_ATTEMPTS_IDX 1U
+
+/* The application is linked to start at flash page 8; the bootloader occupies
+ * pages 0-7. Must match the application linker script and bl_layout.h. */
+#define APP_BASE_ADDR         0x08004000U
 
 /* Thermal regulation: PI controller that computes a power ceiling holding
  * the PCB temperature at maxTemp. Below maxTemp the ceiling saturates at
@@ -194,7 +232,7 @@ UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 uint8_t major_version = 4;
-uint8_t minor_version = 1;
+uint8_t minor_version = 3;
 
 /* Debug variables */
 uint8_t time = 1;
@@ -253,7 +291,7 @@ const float *LedPowerArray;
 uint8_t LedPowerArrayLenght;
 uint8_t arrayIndex = 0;
 
-uint32_t settings_data_default[] = {2, 1, 1, 1, 1, 0};
+uint32_t settings_data_default[] = {2, 1, 1, 1, 1, 1};
 
 float maxTemp = 75.0;
 
@@ -302,6 +340,7 @@ uint8_t immediateStart = 0;
 uint8_t remember_power = 0;
 uint8_t remember_power_plus_one = 0;
 uint8_t idle_blink_mode = 0;
+uint8_t sos_enabled = 1;
 uint32_t Flash_Rx_Data[6];
 uint32_t Flash_Tx_Data[6];
 
@@ -531,27 +570,26 @@ void watchdog_start(void){
 
 /* -------------------- Bootloader entry ---------------------- */
 
-/* Request the ROM bootloader via a backup register and reset. The jump
- * happens early on the next boot, before the watchdog is started, so an
- * OTA flash is not interrupted by a watchdog reset. */
-void request_bootloader_reboot(void){
+static void backup_access_enable(void){
 	__HAL_RCC_PWR_CLK_ENABLE();
 	HAL_PWR_EnableBkUpAccess();
 	__HAL_RCC_RTCAPB_CLK_ENABLE();
-	TAMP->BKP0R = BOOTLOADER_REQUEST_MAGIC;
+}
+
+/* Request an OTA update: set the request magic in backup register 0 and reset.
+ * The resident bootloader runs first on the next boot, sees the magic and enters
+ * OTA-receive mode. The backup register survives this soft reset. */
+void request_ota_update(void){
+	backup_access_enable();
+	TAMP->BKP0R = OTA_REQUEST_MAGIC;
 	NVIC_SystemReset();
 }
 
-/* Check (and consume) a pending bootloader request */
-uint8_t bootloader_reboot_requested(void){
-	__HAL_RCC_PWR_CLK_ENABLE();
-	HAL_PWR_EnableBkUpAccess();
-	__HAL_RCC_RTCAPB_CLK_ENABLE();
-	if (TAMP->BKP0R == BOOTLOADER_REQUEST_MAGIC){
-		TAMP->BKP0R = 0;
-		return 1;
-	}
-	return 0;
+/* Tell the bootloader this boot succeeded, so a genuine boot loop (a CRC-valid
+ * but broken image) is still distinguishable from a normal restart. */
+void clear_boot_attempts(void){
+	backup_access_enable();
+	(&TAMP->BKP0R)[BKP_BOOT_ATTEMPTS_IDX] = 0;
 }
 
 /* --------------------- Settings storage --------------------- */
@@ -578,6 +616,138 @@ uint8_t settings_load(uint32_t *data){
 	}
 	memcpy(data, block, SETTINGS_WORDS*4);
 	return 1;
+}
+
+/* Valid option range for each settings word (see the file header). Word 5
+ * (SOS gesture) also accepts 0: it was an unused placeholder before the
+ * setting existed and reads back as 0 from settings saved by old firmware. */
+static const uint32_t settings_option_max[SETTINGS_WORDS] = {7, 4, 2, 3, 3, 2};
+
+uint8_t settings_values_valid(const uint32_t *data){
+	for (int i = 0; i < SETTINGS_WORDS; i++){
+		uint32_t min = (i == 5) ? 0 : 1;
+		if (data[i] < min || data[i] > settings_option_max[i]){
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/* Parse the comma separated value list of a __SET__ command. Returns 1 and
+ * fills values[SETTINGS_WORDS] on success, 0 on any malformed input
+ * (including trailing garbage after the last value). */
+uint8_t settings_parse_list(const char *s, uint32_t *values){
+	char *end;
+	for (int i = 0; i < SETTINGS_WORDS; i++){
+		values[i] = strtoul(s, &end, 10);
+		if (end == s){ // no digits
+			return 0;
+		}
+		s = end;
+		if (i < SETTINGS_WORDS - 1){
+			if (*s != ','){
+				return 0;
+			}
+			s++;
+		}
+	}
+	while (*s == ' '){
+		s++;
+	}
+	return *s == '\0';
+}
+
+void ramp_LedPower(float from, float to, uint32_t duration_ms); // defined below
+
+/* Power mode tables (setting word 0). Must have static storage:
+ * LedPowerArray keeps pointing at the selected table. */
+static const float powerModeArray_1[5] = {5, 20, 50, 70, 100}; //100% is 90 W
+static const float powerModeArray_2[3] = {5, 50, 100}; //Default
+static const float powerModeArray_3[2] = {5, 100};
+static const float powerModeArray_4[2] = {5, 70};
+static const float powerModeArray_5[1] = {100};
+static const float powerModeArray_6[1] = {50};
+static const float powerModeArray_7[1] = {5};
+
+/* Apply the settings in Flash_Rx_Data to the runtime state. Called at boot
+ * and after a settings write over BLE, so everything here must be safe to
+ * change while the lamp is running. Boot-only consequences (initial
+ * ST_IDLE/ST_RUN state, restoring the last power step) stay in main(). */
+void apply_settings(void){
+	uint8_t was_running = (activeState == ST_RUN);
+	float previous_power = LedPower;
+
+	switch (Flash_Rx_Data[0]){
+		case 1:  LedPowerArray = powerModeArray_1; LedPowerArrayLenght = 5; break;
+		case 3:  LedPowerArray = powerModeArray_3; LedPowerArrayLenght = 2; break;
+		case 4:  LedPowerArray = powerModeArray_4; LedPowerArrayLenght = 2; break;
+		case 5:  LedPowerArray = powerModeArray_5; LedPowerArrayLenght = 1; break;
+		case 6:  LedPowerArray = powerModeArray_6; LedPowerArrayLenght = 1; break;
+		case 7:  LedPowerArray = powerModeArray_7; LedPowerArrayLenght = 1; break;
+		// Unknown or corrupt setting: fall back to the default power modes
+		case 2:
+		default: LedPowerArray = powerModeArray_2; LedPowerArrayLenght = 3; break;
+	}
+	if (arrayIndex >= LedPowerArrayLenght){
+		// The current power step does not exist in the new power mode list
+		arrayIndex = 0;
+	}
+	if (was_running && !SOSmode && LedPowerArray[arrayIndex] != previous_power){
+		// The brightness target changed while the light is on: ramp to it like
+		// every other transition instead of stepping instantly (e.g. 5% -> 100%
+		// would otherwise blind the rider).
+		ramp_LedPower(previous_power, LedPowerArray[arrayIndex], 400);
+	}
+
+	// Power source: dimming thresholds plus the reserve mode thresholds.
+	// Reserve latches at ~2.9 V/cell under load and releases only at a
+	// voltage an empty pack cannot rebound to (i.e. battery replaced).
+	switch (Flash_Rx_Data[1]){
+		case 2: // 4S Li-ion
+			lowVoltage = 12;
+			minVoltage = 10;
+			reserveVoltage = 11.6;
+			reserveReleaseVoltage = 14.2;
+			break;
+		case 3: // 12V lead acid
+			lowVoltage = 11.5;
+			minVoltage = 10.5;
+			reserveVoltage = 10.5;
+			reserveReleaseVoltage = 12.4;
+			break;
+		case 4: // DC source: no battery to protect
+			lowVoltage = 7.1;
+			minVoltage = 7;
+			reserveVoltage = 0;
+			reserveReleaseVoltage = 0;
+			break;
+		case 1: // 3S Li-ion
+		default:
+			lowVoltage = 9;
+			minVoltage = 8.1;
+			reserveVoltage = 8.7;
+			reserveReleaseVoltage = 10.7;
+			break;
+	}
+
+	/* A latched reserve mode belongs to the previous power source: with a new
+	 * source it must be re-evaluated against the new thresholds (a source
+	 * without reserve, i.e. DC, could otherwise never release the latch). If
+	 * the battery really is empty the latch re-engages after the debounce. */
+	static uint32_t applied_power_source = 0;
+	if (Flash_Rx_Data[1] != applied_power_source){
+		applied_power_source = Flash_Rx_Data[1];
+		ReserveMode = 0;
+		reserve_below = 0;
+	}
+
+	immediateStart = (Flash_Rx_Data[2] == 2);
+	remember_power = (Flash_Rx_Data[3] == 2) || (Flash_Rx_Data[3] == 3);
+	remember_power_plus_one = (Flash_Rx_Data[3] == 3);
+	idle_blink_mode = Flash_Rx_Data[4];
+	/* Disabling the gesture deliberately does not stop an already active SOS
+	 * beacon: it is an emergency signal, a long press stops it. */
+	sos_enabled = (Flash_Rx_Data[5] != 2); // 0 (pre-4.2 settings) means enabled
 }
 
 /* ----------------------- Health log ------------------------- */
@@ -943,7 +1113,7 @@ void get_ButtonStatus(){
 		Pressed = 0;
 	}
 
-	if(Pressed_SOSmode && (releasedTime<pressedTime ) && ((HAL_GetTick() - pressedTime) >= SOSMODE_PRESS_TIME) && activeState == ST_RUN){
+	if(sos_enabled && Pressed_SOSmode && (releasedTime<pressedTime ) && ((HAL_GetTick() - pressedTime) >= SOSMODE_PRESS_TIME) && activeState == ST_RUN){
 		SOSmode=1;
 		SOS_pulse_index = 0;
 		Pressed_SOSmode = 0;
@@ -1030,13 +1200,14 @@ void run_settings_menu(){
 				settings_save(settings_data_default);
 			}
 			else{
-				// Store the choice in the pending settings.
-				// Factory reset NO stores 0, everything else its option number.
-				uint8_t value = (menu == SETTINGS_FACTORY_RESET_MENU) ? 0 : option + 1;
-				Flash_Rx_Data[settings_menus[menu].settings_index] = value;
-
-				// Confirm the choice with the main LEDs, then restart the top menu
-				blink_mainLED(value, 20, 300, 5);
+				// Store the choice in the pending settings. Factory reset NO
+				// stores nothing: its settings word holds the SOS gesture
+				// setting (changed from the app), which must survive.
+				if (menu != SETTINGS_FACTORY_RESET_MENU){
+					Flash_Rx_Data[settings_menus[menu].settings_index] = option + 1;
+					// Confirm the choice with the main LEDs
+					blink_mainLED(option + 1, 20, 300, 5);
+				}
 				in_submenu = 0;
 				menu = 0;
 				settings_present_item(1);
@@ -1311,63 +1482,6 @@ int factory_reset_BLE_module(){
 	return ok;
 }
 
-void jump2STinternalBootloader(void){
-	void (*SysMemBootJump)(void);
-	volatile uint32_t addr = 0x1FFF0000;
-
-	/**
-	* Disable RCC, set it to default (after reset) settings
-	* Internal clock, no PLL, etc.
-	*/
-	HAL_RCC_DeInit();
-
-	/**
-	* Disable systick timer and reset it to default values
-	*/
-	SysTick->CTRL = 0;
-	SysTick->LOAD = 0;
-	SysTick->VAL = 0;
-
-	//reset all periphals
-	HAL_DeInit();
-
-	__disable_irq();
-
-	/**
-	* Remap system memory to address 0x0000 0000 in address space
-	*/
-	__HAL_SYSCFG_REMAPMEMORY_SYSTEMFLASH();
-
-	/**
-	* Set jump memory location for system memory
-	* Use address with 4 bytes offset which specifies jump location where program starts
-	*/
-	SysMemBootJump = (void (*)(void)) (*((uint32_t *)(addr + 4)));
-
-	/**
-	* Set main stack pointer.
-	* This step must be done last otherwise local variables in this function
-	* don't have proper value since stack pointer is located on different position
-	*
-	* Set direct address location which specifies stack pointer in SRAM location
-	*/
-	__set_MSP(*(uint32_t *)addr);
-
-	/**
-	* Re-enable interrupts so the system bootloader starts in the same state
-	* as after a reset (PRIMASK cleared). Leaving them disabled can prevent
-	* the ROM bootloader from communicating.
-	*/
-	__enable_irq();
-
-	/**
-	* Actually call our function to jump to set location
-	* This will start system memory execution
-	*/
-	SysMemBootJump();
-	while(1);
-}
-
 /* USER CODE END 0 */
 
 /**
@@ -1378,7 +1492,10 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-
+  /* Relocate the vector table: the application runs from 0x08004000, above the
+     bootloader. The bootloader sets this before jumping, but set it here too so
+     the application is correct independently of how it was entered. */
+  SCB->VTOR = APP_BASE_ADDR;
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -1409,13 +1526,8 @@ int main(void)
   MX_I2C2_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
-	/* Jump to the ROM bootloader if requested before the reset. Must happen
-	   before the watchdog is started: the IWDG cannot be stopped and would
-	   reset the bootloader in the middle of an OTA flash. */
-	if (bootloader_reboot_requested()){
-		jump2STinternalBootloader();
-	}
-
+	/* The resident bootloader (flash pages 0-7) now owns early boot and OTA
+	   entry; the application no longer jumps to any bootloader itself. */
 	watchdog_start();
 
 	HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED);
@@ -1479,121 +1591,20 @@ int main(void)
 
   	// If the button is held at power-on: enter programming mode
   	if(sensor_values.buttonState){
-  		if (!settings_load(Flash_Rx_Data)){
+  		if (!settings_load(Flash_Rx_Data) || !settings_values_valid(Flash_Rx_Data)){
   			memcpy(Flash_Rx_Data, settings_data_default, sizeof(settings_data_default));
   		}
   		run_settings_menu();
   	}
 
   	// Read settings at start-up. Invalid CRC (erased, corrupt or pre-CRC
-  	// flash content) restores the defaults.
-  	if (!settings_load(Flash_Rx_Data)){
+  	// flash content) or out-of-range values restore the defaults.
+  	if (!settings_load(Flash_Rx_Data) || !settings_values_valid(Flash_Rx_Data)){
   		memcpy(Flash_Rx_Data, settings_data_default, sizeof(settings_data_default));
   		settings_save(Flash_Rx_Data);
   	}
 
-  	/* Power mode tables. Must be static: LedPowerArray keeps pointing at the
-  	   selected table for the lifetime of the program. */
-  	static const float powerModeArray_1[5] = {5, 20, 50, 70, 100}; //100% is 90 W
-  	static const float powerModeArray_2[3] = {5, 50, 100}; //Default
-  	static const float powerModeArray_3[2] = {5, 100};
-  	static const float powerModeArray_4[2] = {5, 70};
-  	static const float powerModeArray_5[1] = {100};
-  	static const float powerModeArray_6[1] = {50};
-  	static const float powerModeArray_7[1] = {5};
-
-  	if(Flash_Rx_Data[0]== 1){
-  		LedPowerArray = powerModeArray_1;
-  		LedPowerArrayLenght = 5;
-  	}
-  	else if(Flash_Rx_Data[0]== 2){
-  		LedPowerArray = powerModeArray_2;
-  		LedPowerArrayLenght = 3;
-  	}
-  	else if(Flash_Rx_Data[0]== 3){
-  		LedPowerArray = powerModeArray_3;
-  		LedPowerArrayLenght = 2;
-  	}
-  	else if(Flash_Rx_Data[0]== 4){
-  		LedPowerArray = powerModeArray_4;
-  		LedPowerArrayLenght = 2;
-  	}
-  	else if(Flash_Rx_Data[0]== 5){
-  		LedPowerArray = powerModeArray_5;
-  		LedPowerArrayLenght = 1;
-  	}
-  	else if(Flash_Rx_Data[0]== 6){
-  		LedPowerArray = powerModeArray_6;
-  		LedPowerArrayLenght = 1;
-  	}
-  	else if(Flash_Rx_Data[0]== 7){
-  		LedPowerArray = powerModeArray_7;
-  		LedPowerArrayLenght = 1;
-  	}
-  	else{
-  		// Unknown or corrupt setting: fall back to the default power modes
-  		LedPowerArray = powerModeArray_2;
-  		LedPowerArrayLenght = 3;
-  	}
-
-  	// Power source: dimming thresholds plus the reserve mode thresholds.
-  	// Reserve latches at ~2.9 V/cell under load and releases only at a
-  	// voltage an empty pack cannot rebound to (i.e. battery replaced).
-  	if(Flash_Rx_Data[1]== 1){ // 3S Li-ion
-  		lowVoltage = 9;
-  		minVoltage = 8.1;
-  		reserveVoltage = 8.7;
-  		reserveReleaseVoltage = 10.7;
-  	  	}
-  	  	else if(Flash_Rx_Data[1]== 2){ // 4S Li-ion
-			lowVoltage = 12;
-			minVoltage = 10;
-			reserveVoltage = 11.6;
-			reserveReleaseVoltage = 14.2;
-  	  	}
-  	  	else if(Flash_Rx_Data[1]== 3){ // 12V lead acid
-			lowVoltage = 11.5;
-			minVoltage = 10.5;
-			reserveVoltage = 10.5;
-			reserveReleaseVoltage = 12.4;
-  	  	}
-  	  	else if(Flash_Rx_Data[1]== 4){ // DC source: no battery to protect
-			lowVoltage = 7.1;
-			minVoltage = 7;
-			reserveVoltage = 0;
-			reserveReleaseVoltage = 0;
-	}
-
-	if(Flash_Rx_Data[2]== 1){
-		immediateStart = 0;
-	}
-	else if(Flash_Rx_Data[2]== 2){
-		immediateStart = 1;
-	}
-
-
-	if(Flash_Rx_Data[3]== 1){
-		remember_power = 0;
-		remember_power_plus_one = 0;
-	}
-	else if(Flash_Rx_Data[3]== 2){
-		remember_power = 1;
-		remember_power_plus_one = 0;
-		}
-	else if(Flash_Rx_Data[3]== 3){
-		remember_power = 1;
-		remember_power_plus_one = 1;
-		}
-
-	if(Flash_Rx_Data[4]== 1){
-			idle_blink_mode = 1;
-		}
-	else if(Flash_Rx_Data[4]== 2){
-			idle_blink_mode = 2;
-		}
-	else if(Flash_Rx_Data[4]== 3){
-			idle_blink_mode = 3;
-		}
+  	apply_settings();
 
   	if (immediateStart){
   		activeState = ST_RUN;
@@ -1615,6 +1626,14 @@ int main(void)
   while (1)
   {
 	  WATCHDOG_KICK();
+	  // Confirm a good boot after a few seconds of running so the bootloader's
+	  // boot-attempt counter cannot trap a healthy image. A firmware that
+	  // hardfaults during init never reaches this and is trapped into OTA mode.
+	  static uint8_t boot_confirmed = 0;
+	  if (!boot_confirmed && HAL_GetTick() > 3000){
+		  clear_boot_attempts();
+		  boot_confirmed = 1;
+	  }
 	  GetSensorData();
 	  health_task();
 	  //Main Switch
@@ -1729,9 +1748,9 @@ int main(void)
 			debugPrintTRIO(&huart2,"RESPONCE: ", line_buffer, "\n"); // echo received line
 
 			if (strstr(line_buffer, "__OTA__") != NULL){
-				debugPrintln(&huart1,"Received OTA Request, going into Bootloader");
+				debugPrintln(&huart1,"Received OTA Request, entering bootloader");
 				health_save(); // persist before the reset
-				request_bootloader_reboot(); // resets; the jump happens on the next boot before the watchdog starts
+				request_ota_update(); // set the OTA flag and reset; the resident bootloader takes over
 			}
 
 			else if (strstr(line_buffer, "__LONGPRESS__") != NULL){
@@ -1747,6 +1766,44 @@ int main(void)
 			else if (strstr(line_buffer, "__VERSION__") != NULL){
 		  		snprintf(buffer, sizeof(buffer), "AxxBeam Version: %u.%u", major_version, minor_version);
 		  		debugPrintln(&huart1, buffer);
+			}
+
+			else if (strstr(line_buffer, "__GETSET__") != NULL){
+		  		snprintf(buffer, sizeof(buffer), "SETTINGS:%lu,%lu,%lu,%lu,%lu,%lu",
+		  			Flash_Rx_Data[0], Flash_Rx_Data[1], Flash_Rx_Data[2],
+		  			Flash_Rx_Data[3], Flash_Rx_Data[4], Flash_Rx_Data[5]);
+		  		debugPrintln(&huart1, buffer);
+			}
+
+			else if (strstr(line_buffer, "__SET__:") != NULL){
+				// Settings write from the app. Nothing is changed unless the
+				// values parse, are in range, and survive a save + read-back
+				// from flash; the reply always reflects what flash now holds.
+				// strstr like the other commands: leading garbage (e.g. bytes
+				// lost while a flash erase stalled the CPU) is tolerated.
+				uint32_t new_settings[SETTINGS_WORDS];
+				if (!settings_parse_list(strstr(line_buffer, "__SET__:") + 8, new_settings)){
+					debugPrintln(&huart1, "SETERR:PARSE");
+				}
+				else if (!settings_values_valid(new_settings)){
+					debugPrintln(&huart1, "SETERR:RANGE");
+				}
+				else{
+					settings_save(new_settings);
+					if (settings_load(Flash_Rx_Data)){
+						apply_settings();
+						snprintf(buffer, sizeof(buffer), "SETOK:%lu,%lu,%lu,%lu,%lu,%lu",
+							Flash_Rx_Data[0], Flash_Rx_Data[1], Flash_Rx_Data[2],
+							Flash_Rx_Data[3], Flash_Rx_Data[4], Flash_Rx_Data[5]);
+						debugPrintln(&huart1, buffer);
+					}
+					else{
+						// Read-back CRC failed: restore a sane state from defaults
+						memcpy(Flash_Rx_Data, settings_data_default, sizeof(settings_data_default));
+						apply_settings();
+						debugPrintln(&huart1, "SETERR:SAVE");
+					}
+				}
 			}
 
 			else if (strstr(line_buffer, "__HEALTH__") != NULL){

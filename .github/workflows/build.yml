@@ -1,0 +1,40 @@
+name: Build Firmware
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Install ARM GCC toolchain
+      uses: carlosperate/arm-none-eabi-gcc-action@v1
+      with:
+        release: '13.3.Rel1'   # matches the local STM32CubeIDE toolchain
+
+    - name: Build application firmware
+      run: make -C AxxBeam_firmware -j$(nproc)
+
+    - name: Build bootloader
+      run: make -C AxxBeam_bootloader -j$(nproc)
+
+    - name: Report firmware sizes
+      run: |
+        arm-none-eabi-size AxxBeam_firmware/build/AxxBeam.elf
+        arm-none-eabi-size AxxBeam_bootloader/build/AxxBeam_bootloader.elf
+
+    - name: Upload firmware artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: firmware
+        path: |
+          AxxBeam_firmware/build/AxxBeam.elf
+          AxxBeam_firmware/build/AxxBeam.bin
+          AxxBeam_bootloader/build/AxxBeam_bootloader.elf

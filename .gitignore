@@ -1,0 +1,3 @@
+# Release artifacts produced by tools/mkfirmware.py (published to GitHub Releases, not tracked)
+/AxxBeam-*.bin
+/AxxBeam-*.elf
