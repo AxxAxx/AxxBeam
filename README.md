@@ -58,7 +58,7 @@ The hardware is built around the [STM32G431KBU6](https://www.st.com/en/microcont
 | **Cable** | 500 mm, 4.7 mm diameter, Anderson PowerPole 45 connector |
 | **Mount** | GoPro-style + M4 threaded holes |
 | **Light levels** | 5%, 50%, 100% (configurable) |
-| **Firmware version** | 4.3 |
+| **Firmware version** | 4.4 |
 
 # Photometric Test Results
 AxxBeam has been independently tested by [OliNo Labs](https://www.olino.org) (test number 20260304.001, issued 2026-04-03). The photometric data is available in both [IES](./other/Axel-Axxbeam.IES) and [EULUMDAT/LDT](./other/Axel-Axxbeam_eulumdat.ldt) formats.
@@ -214,6 +214,9 @@ During normal RUN operation, holding the button for **4 seconds** activates SOS 
 The 4-second gesture can be disabled from the Android app (Settings tab) if there is a risk of triggering it by accident. Disabling the gesture does not stop an SOS beacon that is already active — a long press does.
 
 # Firmware Update
+
+> **Step-by-step commands for building, SWD first install, WRP and OTA updates are in
+> [FLASHING.md](./FLASHING.md).** The overview below explains how it works.
 
 Since firmware **4.3** the lamp carries a small resident **bootloader** (flash pages 0–7,
 write-protected) that lets the Android app update the firmware over Bluetooth, safely: an
