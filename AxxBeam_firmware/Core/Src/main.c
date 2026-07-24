@@ -232,7 +232,7 @@ UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 uint8_t major_version = 4;
-uint8_t minor_version = 4;
+uint8_t minor_version = 5;
 
 /* Debug variables */
 uint8_t time = 1;

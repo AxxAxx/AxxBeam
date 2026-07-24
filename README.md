@@ -58,7 +58,7 @@ The hardware is built around the [STM32G431KBU6](https://www.st.com/en/microcont
 | **Cable** | 500 mm, 4.7 mm diameter, Anderson PowerPole 45 connector |
 | **Mount** | GoPro-style + M4 threaded holes |
 | **Light levels** | 5%, 50%, 100% (configurable) |
-| **Firmware version** | 4.4 |
+| **Firmware version** | 4.5 |
 
 # Photometric Test Results
 AxxBeam has been independently tested by [OliNo Labs](https://www.olino.org) (test number 20260304.001, issued 2026-04-03). The photometric data is available in both [IES](./other/Axel-Axxbeam.IES) and [EULUMDAT/LDT](./other/Axel-Axxbeam_eulumdat.ldt) formats.

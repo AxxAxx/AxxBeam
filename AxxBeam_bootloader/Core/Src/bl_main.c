@@ -237,8 +237,40 @@ static uint32_t flash_write_addr;      /* next byte address to program */
 static uint8_t  flash_dw_buf[8];       /* pending sub-doubleword bytes */
 static uint32_t flash_dw_count;
 
+/* Diagnostics for the last flash failure, reported back to the app in the error
+ * frame and readable over SWD. */
+static volatile uint32_t g_flash_err = 0;   /* FLASH_SR error bits (program) or HAL error (erase) */
+static volatile uint32_t g_flash_addr = 0;  /* address / page base of the failure */
+
+/* All FLASH_SR error flags for this part. */
+#define FLASH_SR_ERR_MASK (FLASH_SR_OPERR | FLASH_SR_PROGERR | FLASH_SR_WRPERR | \
+    FLASH_SR_PGAERR | FLASH_SR_SIZERR | FLASH_SR_PGSERR | FLASH_SR_MISERR | \
+    FLASH_SR_FASTERR | FLASH_SR_RDERR | FLASH_SR_OPTVERR)
+
 static uint8_t page_in_app_region(uint32_t page) {
     return (page >= APP_START_PAGE) && (page <= META_PAGE);
+}
+
+/* Program one 64-bit doubleword, executed FROM RAM. On this single-bank device a
+ * flash instruction-fetch stall must never land between the two 32-bit stores of
+ * a doubleword program, or the controller flags a programming-sequence error.
+ * Running this routine from RAM guarantees no flash access happens during the
+ * sequence — which the settings code (tiny writes, always cache-hot) got away
+ * with but a full ~47 KB image write does not. Returns 0 on success, else the
+ * FLASH_SR error bits. */
+__attribute__((section(".RamFunc"), noinline))
+static uint32_t ram_program_dw(uint32_t addr, uint32_t lo, uint32_t hi) {
+    while (FLASH->SR & FLASH_SR_BSY) { }
+    FLASH->SR = FLASH_SR_ERR_MASK | FLASH_SR_EOP;   /* clear stale flags */
+    FLASH->CR |= FLASH_CR_PG;
+    *(volatile uint32_t *)(addr)     = lo;
+    __ISB();
+    *(volatile uint32_t *)(addr + 4) = hi;
+    while (FLASH->SR & FLASH_SR_BSY) { }
+    uint32_t err = FLASH->SR & FLASH_SR_ERR_MASK;
+    FLASH->SR = FLASH_SR_EOP;                        /* clear EOP */
+    FLASH->CR &= ~FLASH_CR_PG;
+    return err;
 }
 
 /* Erase the metadata page FIRST (invalidate the app), then the app pages.
@@ -255,14 +287,20 @@ static uint8_t flash_begin(void) {
     e.TypeErase = FLASH_TYPEERASE_PAGES;
     e.Page = META_PAGE;
     e.NbPages = 1;
-    if (HAL_FLASHEx_Erase(&e, &err) != HAL_OK) { HAL_FLASH_Lock(); return 0; }
+    if (HAL_FLASHEx_Erase(&e, &err) != HAL_OK) {
+        g_flash_err = HAL_FLASH_GetError(); g_flash_addr = META_ADDR;
+        HAL_FLASH_Lock(); return 0;
+    }
 
     /* 2. application pages (8..58) */
     if (!page_in_app_region(APP_START_PAGE) || !page_in_app_region(META_PAGE - 1)) { HAL_FLASH_Lock(); return 0; }
     e.Page = APP_START_PAGE;
     e.NbPages = META_PAGE - APP_START_PAGE;   /* pages 8..58 */
     WATCHDOG_KICK();
-    if (HAL_FLASHEx_Erase(&e, &err) != HAL_OK) { HAL_FLASH_Lock(); return 0; }
+    if (HAL_FLASHEx_Erase(&e, &err) != HAL_OK) {
+        g_flash_err = HAL_FLASH_GetError(); g_flash_addr = APP_BASE;
+        HAL_FLASH_Lock(); return 0;
+    }
     WATCHDOG_KICK();
 
     flash_write_addr = APP_BASE;
@@ -271,13 +309,22 @@ static uint8_t flash_begin(void) {
 }
 
 static uint8_t flash_program_dw(uint32_t addr, const uint8_t *b8) {
-    /* Guard: never program outside the app image region. */
-    if (addr < APP_BASE || (addr + 8U) > META_ADDR)
+    /* Guard: only ever program the app image region and its metadata page
+     * [APP_BASE, META_ADDR + one page) — i.e. pages 8..59. This still refuses
+     * the bootloader (below APP_BASE) and the user-data pages 60..63 (at and
+     * above META_ADDR + FLASH_PAGE_BYTES = 0x0801E000). The metadata marker is
+     * written AT META_ADDR, so the upper bound must include that page. */
+    if (addr < APP_BASE || (addr + 8U) > (META_ADDR + FLASH_PAGE_BYTES))
         return 0;
-    uint64_t dw;
-    memcpy(&dw, b8, 8);
-    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD, addr, dw) != HAL_OK)
+    uint32_t lo, hi;
+    memcpy(&lo, b8, 4);
+    memcpy(&hi, b8 + 4, 4);
+    uint32_t err = ram_program_dw(addr, lo, hi);
+    if (err) {
+        g_flash_err = err;
+        g_flash_addr = addr;
         return 0;
+    }
     return 1;
 }
 
@@ -392,6 +439,18 @@ static void reply_ack(const uint8_t *payload, uint16_t plen) { tx_frame(OTA_RSP_
 static void reply_nack(uint8_t reason)  { tx_frame(OTA_RSP_NACK, &reason, 1); }
 static void reply_error(uint8_t reason) { tx_frame(OTA_RSP_ERROR, &reason, 1); }
 
+/* Error reply carrying the last flash diagnostics: [reason, err(4 LE), addr(4 LE)].
+ * The app shows err/addr to make a flash failure diagnosable without a debugger. */
+static void reply_error_flash(uint8_t reason) {
+    uint8_t p[9];
+    p[0] = reason;
+    p[1] = (uint8_t)(g_flash_err);       p[2] = (uint8_t)(g_flash_err >> 8);
+    p[3] = (uint8_t)(g_flash_err >> 16); p[4] = (uint8_t)(g_flash_err >> 24);
+    p[5] = (uint8_t)(g_flash_addr);      p[6] = (uint8_t)(g_flash_addr >> 8);
+    p[7] = (uint8_t)(g_flash_addr >> 16);p[8] = (uint8_t)(g_flash_addr >> 24);
+    tx_frame(OTA_RSP_ERROR, p, 9);
+}
+
 static int rx_byte(uint8_t *b, uint32_t timeout_ms) {
     return HAL_UART_Receive(&huart1, b, 1, timeout_ms) == HAL_OK;
 }
@@ -489,7 +548,7 @@ static void ota_loop(void) {
             uint32_t dlen = plen - 4;
             if (offset + dlen > image_len) { reply_nack(OTA_ERR_BAD_LEN); break; }
             if (offset == recv_offset) {
-                if (!flash_write_bytes(rx_buf + 4, dlen)) { HAL_FLASH_Lock(); reply_error(OTA_ERR_FLASH); state = WAIT_START; break; }
+                if (!flash_write_bytes(rx_buf + 4, dlen)) { HAL_FLASH_Lock(); reply_error_flash(OTA_ERR_FLASH); state = WAIT_START; break; }
                 recv_offset += dlen;
                 uint8_t echo[4] = { rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3] };
                 reply_ack(echo, 4);
@@ -505,7 +564,7 @@ static void ota_loop(void) {
         case OTA_CMD_END:
             if (state != RECEIVING)       { reply_nack(OTA_ERR_BAD_STATE); break; }
             if (recv_offset != image_len) { HAL_FLASH_Lock(); reply_error(OTA_ERR_BAD_LEN); state = WAIT_START; break; }
-            if (!flash_finish())          { HAL_FLASH_Lock(); reply_error(OTA_ERR_FLASH); state = WAIT_START; break; }
+            if (!flash_finish())          { HAL_FLASH_Lock(); reply_error_flash(OTA_ERR_FLASH); state = WAIT_START; break; }
             WATCHDOG_KICK();
             if (crc32_calc((const uint8_t *)APP_BASE, image_len) != image_crc) {
                 HAL_FLASH_Lock();
@@ -513,7 +572,7 @@ static void ota_loop(void) {
                 state = WAIT_START;
                 break;
             }
-            if (!flash_write_meta(image_len, image_crc)) { HAL_FLASH_Lock(); reply_error(OTA_ERR_FLASH); state = WAIT_START; break; }
+            if (!flash_write_meta(image_len, image_crc)) { HAL_FLASH_Lock(); reply_error_flash(OTA_ERR_FLASH); state = WAIT_START; break; }
             HAL_FLASH_Lock();
             tx_frame(OTA_RSP_DONE, NULL, 0);
             HAL_Delay(300);               /* let the reply reach the phone */

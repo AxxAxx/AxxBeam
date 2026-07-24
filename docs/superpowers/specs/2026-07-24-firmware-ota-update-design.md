@@ -123,6 +123,17 @@ Consequence: the only unrecoverable state would require the write-protected boot
 to be damaged, which OTA cannot do. Every interrupted/corrupt OTA leaves a lamp that boots
 into the bootloader and accepts a fresh image.
 
+### Implementation note: program flash from RAM (found during bring-up)
+
+The STM32G431 has a single flash bank. During a 64-bit doubleword program the two 32-bit
+stores must occur with no flash instruction-fetch between them, or the controller raises a
+programming-sequence error. The existing settings code (a few doublewords, always
+cache-hot) never trips this, but writing a full ~47 KB image (~5,850 doublewords) does once a
+cache eviction slips a fetch into the sequence. The bootloader therefore runs its doubleword
+programmer (`ram_program_dw`) from RAM (`.RamFunc`), so no flash access can happen mid-write.
+The bootloader also reports the flash status register + address in its OTA error frame so a
+flash failure is diagnosable from the app without a debugger.
+
 ## Custom OTA protocol (8N1, over RN4871 transparent UART)
 
 - Framed packets: `SOF(0x7E) | TYPE | LEN(2) | PAYLOAD | CRC16`. A length-based framer with
