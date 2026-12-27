@@ -37,7 +37,7 @@ float TMP1075_Read_Temperature(I2C_HandleTypeDef *hi2c) {
     temp_raw >>= 4;
 
     // Convert the raw temperature to Celsius (TMP1075 is 0.0625°C/LSB)
-    temperature = temp_raw * 0.0625;
+    temperature = temp_raw * 0.0625f;
 
     return temperature;
 }

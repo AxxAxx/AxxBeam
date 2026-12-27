@@ -19,6 +19,11 @@ jobs:
       with:
         release: '13.3.Rel1'   # matches the local STM32CubeIDE toolchain
 
+    - name: Test pairing code
+      run: |
+        gcc -Wall -Wextra -Werror -IAxxBeam_firmware/Core/Inc AxxBeam_firmware/tests/ble_auth_test.c AxxBeam_firmware/Core/Src/ble_auth.c -o ble_auth_test
+        ./ble_auth_test
+
     - name: Build application firmware
       run: make -C AxxBeam_firmware -j$(nproc)
 

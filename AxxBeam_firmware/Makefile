@@ -41,11 +41,11 @@ C_INCLUDES  = \
 C_SOURCES   = $(wildcard Core/Src/*.c) $(wildcard Drivers/STM32G4xx_HAL_Driver/Src/*.c)
 ASM_SOURCES = Core/Startup/startup_stm32g431kbux.s
 
-CFLAGS  = $(MCU) $(C_DEFS) $(C_INCLUDES) $(OPT) -Wall -fdata-sections -ffunction-sections \
+CFLAGS  = $(MCU) $(C_DEFS) $(C_INCLUDES) $(OPT) -Wall -Wdouble-promotion -fdata-sections -ffunction-sections \
           -std=gnu11 --specs=nano.specs
 LDFLAGS = $(MCU) --specs=nano.specs --specs=nosys.specs -T$(LDSCRIPT) \
           -Wl,-Map=$(BUILD_DIR)/$(TARGET).map,--cref -Wl,--gc-sections -static \
-          -u _printf_float -Wl,--start-group -lc -lm -Wl,--end-group
+          -Wl,--start-group -lc -lm -Wl,--end-group
 
 OBJECTS  = $(addprefix $(BUILD_DIR)/,$(notdir $(C_SOURCES:.c=.o)))
 vpath %.c $(sort $(dir $(C_SOURCES)))

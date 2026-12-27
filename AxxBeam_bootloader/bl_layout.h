@@ -36,7 +36,12 @@ typedef struct {
 /* Backup-register slots (survive soft/IWDG reset, cleared on power loss). */
 #define BKP_OTA_REQUEST      0   /* TAMP->BKP0R: OTA_REQUEST_MAGIC = enter OTA mode */
 #define BKP_BOOT_ATTEMPTS    1   /* TAMP->BKP1R: consecutive boot attempts not yet confirmed */
+#define BKP_BOOT_REQUEST     2   /* TAMP->BKP2R: BOOT_REQUEST_* below, written on every boot */
+#define BKP_APP_UNREADABLE   3   /* TAMP->BKP3R: APP_UNREADABLE_MAGIC = flash ECC error in the app slot */
 #define OTA_REQUEST_MAGIC    0x07A00007U
+#define BOOT_REQUEST_MENU    0x3E9B0001U   /* app opens its settings menu */
+#define BOOT_REQUEST_NONE    0x3E9B0000U   /* normal start, whatever the button does */
+#define APP_UNREADABLE_MAGIC 0xECCDBAD1U
 
 /* A CRC-valid image that keeps resetting before confirming a good boot is
  * treated as broken and traps into OTA mode instead of looping forever. */

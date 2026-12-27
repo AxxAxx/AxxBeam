@@ -6,7 +6,7 @@
  * application at 0x08004000, or receives a new application image over the RN4871
  * transparent UART (BLE) and writes it — in a way that can never brick the lamp.
  *
- * Brick-safety invariants (see docs/superpowers/specs/2026-07-24-...):
+ * Rules that keep an update from bricking the lamp:
  *   1. The bootloader never erases/programs any page below APP_START_PAGE. The
  *      flash helpers refuse it, and pages 0-7 are option-byte write-protected.
  *   2. It is self-contained: its own clock, UART, flash, CRC; references nothing
@@ -22,6 +22,10 @@
  *   7. A CRC-valid image that keeps resetting before confirming a good boot
  *      (boot-attempt counter >= MAX_BOOT_ATTEMPTS) traps into OTA mode, so even a
  *      valid-but-broken firmware is recoverable over BLE without opening the lamp.
+ *   8. A flash ECC error in the app slot or its marker (a write torn by power
+ *      loss) is handled as "app invalid" instead of hanging in the NMI.
+ *   9. OTA mode is left again when nobody talks to it and the app is valid, or
+ *      at once with a button press when it was entered with the button.
  */
 
 #include "stm32g4xx_hal.h"
@@ -40,9 +44,17 @@
 
 /* Hall button on PA0 (ADC1_IN1). Read via ADC like the application; a magnet
  * held at the switch reads above this 12-bit threshold. Holding the button at
- * power-on forces OTA-receive mode — the guaranteed, no-SWD recovery path for a
- * firmware that is CRC-valid but boot-loops. */
+ * power-on for BUTTON_OTA_HOLD_MS forces OTA-receive mode — the guaranteed,
+ * no-SWD recovery path for a firmware that is CRC-valid but boot-loops. */
 #define BUTTON_ADC_THRESHOLD 2000U
+
+/* Button held at power-on: released before this = open the application's
+ * settings menu, still held after it = force OTA-receive mode. */
+#define BUTTON_OTA_HOLD_MS   8000U
+
+/* Without a valid frame for this long, OTA mode reboots into the app (only if
+ * the app is valid; otherwise there is nothing to boot and we keep waiting). */
+#define OTA_IDLE_TIMEOUT_MS  120000U
 
 UART_HandleTypeDef huart1;
 ADC_HandleTypeDef hadc1;
@@ -198,6 +210,22 @@ static void backup_access_enable(void) {
 static uint32_t bkp_read(uint32_t idx)  { return (&TAMP->BKP0R)[idx]; }
 static void     bkp_write(uint32_t idx, uint32_t v) { (&TAMP->BKP0R)[idx] = v; }
 
+/* A flash double-bit ECC error raises an NMI on read. The realistic cause is the
+ * marker page: power lost while it was being erased or programmed. The startup
+ * file's default handler is an endless loop, and since the same word is read on
+ * every boot that would be a permanent brick. Record that the app slot cannot be
+ * read and reset; app_valid() then reports "invalid" without touching it, and
+ * OTA mode is entered. The next START erases the damaged pages. */
+void NMI_Handler(void) {
+    if (FLASH->ECCR & FLASH_ECCR_ECCD) {
+        FLASH->ECCR |= FLASH_ECCR_ECCD;   /* write 1 to clear */
+        backup_access_enable();
+        bkp_write(BKP_APP_UNREADABLE, APP_UNREADABLE_MAGIC);
+        __DSB();
+    }
+    NVIC_SystemReset();
+}
+
 /* ------------------------------------------------------------------ *
  * CRC
  * ------------------------------------------------------------------ */
@@ -278,7 +306,9 @@ static uint32_t ram_program_dw(uint32_t addr, uint32_t lo, uint32_t hi) {
  * again on any failure so a stray write can never slip through afterwards. */
 static uint8_t flash_begin(void) {
     HAL_FLASH_Unlock();
-    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_OPTVERR);
+    /* Clear every stale error flag (OPTVERR on virgin parts, or one left by a
+     * failed program): the HAL refuses to erase while any of them is set. */
+    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_SR_ERRORS);
     FLASH_EraseInitTypeDef e = {0};
     uint32_t err = 0;
 
@@ -302,6 +332,7 @@ static uint8_t flash_begin(void) {
         HAL_FLASH_Lock(); return 0;
     }
     WATCHDOG_KICK();
+    bkp_write(BKP_APP_UNREADABLE, 0);   /* everything is freshly erased: readable again */
 
     flash_write_addr = APP_BASE;
     flash_dw_count = 0;
@@ -372,6 +403,8 @@ static uint8_t flash_write_meta(uint32_t length, uint32_t crc) {
  * ------------------------------------------------------------------ */
 
 static uint8_t app_valid(void) {
+    if (bkp_read(BKP_APP_UNREADABLE) == APP_UNREADABLE_MAGIC)
+        return 0;   /* reading it would raise the ECC NMI again */
     const AppMeta *m = (const AppMeta *)META_ADDR;
     if (m->magic != APP_META_MAGIC)
         return 0;
@@ -503,13 +536,20 @@ static uint32_t le32(const uint8_t *p) {
 }
 
 /* ------------------------------------------------------------------ *
- * OTA receive loop — never returns except via system reset
+ * OTA receive loop — never returns; left via system reset after a completed
+ * update, or after OTA_IDLE_TIMEOUT_MS of silence when the app is valid
  * ------------------------------------------------------------------ */
 
-static void ota_loop(void) {
+/* Returns only when `by_button` is set (OTA mode was forced with the button) and
+ * the button is released and pressed again before an update has started: someone
+ * who held it too long on the way to the settings menu must not be stuck here. */
+static void ota_loop(uint8_t by_button) {
     enum { WAIT_START, RECEIVING } state = WAIT_START;
     uint32_t image_len = 0, image_crc = 0, recv_offset = 0;
     uint32_t blink_prev = 0;
+    uint32_t last_frame = HAL_GetTick();
+    uint32_t button_prev = 0;
+    uint8_t  button_released = 0;
 
     for (;;) {
         WATCHDOG_KICK();
@@ -521,8 +561,36 @@ static void ota_loop(void) {
 
         uint8_t type;
         uint16_t plen;
-        if (!rx_frame(&type, &plen))
+        if (!rx_frame(&type, &plen)) {
+            /* Way out to the settings menu: first the release, then a new press.
+             * Sampling is rate limited so that no UART bytes are lost to it. */
+            if (by_button && state == WAIT_START && HAL_GetTick() - button_prev >= 30) {
+                button_prev = HAL_GetTick();
+                if (button_held() == button_released) {
+                    HAL_Delay(10);      /* debounce */
+                    if (button_held() == button_released) {
+                        if (button_released && app_valid()) {
+                            HAL_GPIO_WritePin(STATUS_LED_PORT, STATUS_LED_PIN, GPIO_PIN_RESET);
+                            return;
+                        }
+                        button_released = 1;
+                    }
+                }
+            }
+            /* Nobody is updating us: do not leave the lamp dark until it is
+             * unplugged. Once START has erased the app this never triggers. */
+            if (HAL_GetTick() - last_frame >= OTA_IDLE_TIMEOUT_MS) {
+                /* A read error may have been a one-off (supply dip): try again.
+                 * If it was real, the next boot ends up here once more. */
+                uint8_t retry = (bkp_read(BKP_APP_UNREADABLE) == APP_UNREADABLE_MAGIC);
+                bkp_write(BKP_APP_UNREADABLE, 0);
+                if (retry || app_valid())
+                    NVIC_SystemReset();
+                last_frame = HAL_GetTick();
+            }
             continue;
+        }
+        last_frame = HAL_GetTick();
 
         switch (type) {
         case OTA_CMD_PING: {
@@ -592,6 +660,33 @@ static void ota_loop(void) {
     }
 }
 
+/* Really held, not a sensor or supply transient at power-on: a lamp whose plug
+ * bounces must start normally and not open the settings menu. */
+static uint8_t button_held_steady(void) {
+    for (int i = 0; i < 20; i++) {
+        if (!button_held())
+            return 0;
+        HAL_Delay(10);
+    }
+    return 1;
+}
+
+/* Button held at power-on. LED solid while we wait. Returns 1 if it was held for
+ * BUTTON_OTA_HOLD_MS (= force OTA mode), 0 if released earlier (= settings menu). */
+static uint8_t button_held_for_ota(void) {
+    uint32_t start = HAL_GetTick();
+    HAL_GPIO_WritePin(STATUS_LED_PORT, STATUS_LED_PIN, GPIO_PIN_SET);
+    while (HAL_GetTick() - start < BUTTON_OTA_HOLD_MS) {
+        WATCHDOG_KICK();
+        if (!button_held()) {
+            HAL_GPIO_WritePin(STATUS_LED_PORT, STATUS_LED_PIN, GPIO_PIN_RESET);
+            return 0;
+        }
+        HAL_Delay(10);
+    }
+    return 1;
+}
+
 int main(void) {
     HAL_Init();
     clock_config();
@@ -601,23 +696,49 @@ int main(void) {
     backup_access_enable();
     WATCHDOG_KICK();
 
+    /* Why did we reset? The flags accumulate until cleared, so clear them here:
+     * the next boot must only see its own cause. */
+    uint32_t reset_cause = RCC->CSR;
+    __HAL_RCC_CLEAR_RESET_FLAGS();
+    if (reset_cause & RCC_CSR_BORRSTF) {
+        /* Power-on or brown-out. The backup registers survive a short supply dip,
+         * so a weak battery or a bouncing connector would otherwise be counted as
+         * a boot-looping image. Also retry reading an app flagged unreadable. */
+        bkp_write(BKP_BOOT_ATTEMPTS, 0);
+        bkp_write(BKP_APP_UNREADABLE, 0);
+    }
+    bkp_write(BKP_BOOT_REQUEST, BOOT_REQUEST_NONE);
+
     uint32_t ota_req  = bkp_read(BKP_OTA_REQUEST);
     uint32_t attempts = bkp_read(BKP_BOOT_ATTEMPTS);
     uint8_t  valid    = app_valid();
-    uint8_t  button   = button_held();   /* held-at-power-on = forced recovery */
+    uint8_t  ota      = (ota_req == OTA_REQUEST_MAGIC) || !valid || (attempts >= MAX_BOOT_ATTEMPTS);
+
+    /* The button only counts at power-on, not when a software or watchdog reset
+     * happens to hit while the rider is pressing it. */
+    uint8_t  by_button = 0;
+    uint8_t  power_on = !(reset_cause & (RCC_CSR_SFTRSTF | RCC_CSR_IWDGRSTF | RCC_CSR_WWDGRSTF));
+    if (!ota && power_on && button_held_steady()) {
+        if (button_held_for_ota())
+            ota = by_button = 1;
+        else
+            bkp_write(BKP_BOOT_REQUEST, BOOT_REQUEST_MENU);
+    }
 
     /* Enter OTA-receive mode if the app asked for it, the stored app is invalid,
-     * the button is held (guaranteed manual recovery, works after any power
-     * cycle), or a CRC-valid image keeps resetting before confirming a good boot
-     * (best-effort auto-recovery; the counter survives soft/IWDG resets but not a
-     * power cycle, which is why the button path is the real guarantee). */
-    if (ota_req == OTA_REQUEST_MAGIC || !valid || button || attempts >= MAX_BOOT_ATTEMPTS) {
+     * the button is held long enough (guaranteed manual recovery, works after any
+     * power cycle), or a CRC-valid image keeps resetting before confirming a good
+     * boot (best-effort auto-recovery; the counter survives soft/IWDG resets but
+     * not a power cycle, which is why the button path is the real guarantee). */
+    if (ota) {
         /* Enter OTA mode. Consume the request and reset the boot counter so that,
          * after a successful flash + reboot, the new app gets a fresh set of
          * attempts instead of immediately re-trapping. */
         bkp_write(BKP_OTA_REQUEST, 0);
         bkp_write(BKP_BOOT_ATTEMPTS, 0);
-        ota_loop();               /* never returns */
+        ota_loop(by_button);      /* only returns on a button press, see there */
+        attempts = 0;
+        bkp_write(BKP_BOOT_REQUEST, BOOT_REQUEST_MENU);
     }
 
     /* Normal boot: count this attempt (the app clears it once it is running),

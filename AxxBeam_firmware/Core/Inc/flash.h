@@ -72,8 +72,13 @@
 #define FLASH_USER_HEALTH_ADDR   ((uint32_t)ADDR_FLASH_PAGE_60)   /* Health log (hours, records, counters) */
 #define FLASH_USER_FIRST_START_ADDR   ((uint32_t)ADDR_FLASH_PAGE_61)   /* Start @ of user Flash area */
 #define FLASH_USER_SETTINGS_ADDR   ((uint32_t)ADDR_FLASH_PAGE_62)   /* Start @ of user Flash area */
-#define FLASH_USER_LAST_POWER_ADDR   ((uint32_t)ADDR_FLASH_PAGE_63)   /* Start @ of user Flash area */
+#define FLASH_USER_LAST_POWER_ADDR   ((uint32_t)ADDR_FLASH_PAGE_63)   /* Last power index, then a second copy of the settings */
 #define FLASH_USER_END_ADDR     (ADDR_FLASH_PAGE_63 + FLASH_PAGE_SIZE - 1)   /* End @ of user Flash area */
+
+/* Set while Flash_Read_Data reads the user data pages. A flash ECC error in that
+ * window is reported through flash_user_ecc_error by the NMI handler. */
+extern volatile uint8_t flash_user_read_active;
+extern volatile uint8_t flash_user_ecc_error;
 
 /* Function prototypes -------------------------------------------------------*/
 uint32_t GetPage(uint32_t Addr);

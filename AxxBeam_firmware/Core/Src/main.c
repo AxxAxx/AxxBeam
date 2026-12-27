@@ -25,7 +25,7 @@
 *	Weight: 210 g
 *	Input voltage: 7-20 V
 *	Electrical Power: 90 W (e.g 7,5 A at 12 V)
-*	Light flux: 10000 lm
+*	Light flux: 8332 lm (measured)
 *	LEDs: 8 CREE XM-L2
 *	Glass: 3 mm thick Polycarbonate
 *	Cord: 500 mm long, 4.7 mm diameter with Andersson PowerPole 15 connector.
@@ -39,7 +39,10 @@
 * 	+-----------------------------------+
 *	Settings done with this programming interface will be written to non-volatile flash memory.
 *
-* 	Hold button during start-up (plugging in power) to enter programming mode.
+* 	Hold button during start-up (plugging in power), the blue light turns solid. Release it
+* 	within 8 seconds to enter programming mode. (Held longer, the bootloader enters firmware
+* 	update mode instead and the blue light blinks fast. Release and press the button once more
+* 	to get from there to programming mode.)
 * 	Blue indicator light will flash 10 times rapidly to confirm programming mode.
 * 	Blinks for the top level menu will follow and be repeated: 1 BLINK ---(delay)--- 2 BLINK ---(delay)--- 3 BLINK.
 * 	To enter a sub-menu, short press the button after the chosen blink sequence.
@@ -53,7 +56,7 @@
 *
 * 	Eg. To change the power source to 12V lead acid battery:
 * 		- Hold button while plugging in the lamp to a power source
-* 		- The blue indicator light flashes 10 times rapidly (button can be released now)
+* 		- The blue indicator light turns solid, release the button, it flashes 10 times rapidly
 * 		- 1 BLINK --- 2 BLINK ---(short button press) --- (2 BLINK with the main LEDs as confirmation for entering sub-menu 2) ---
 * 		- 1 BLINK --- 2 BLINK --- 3 BLINK ---(short button press)--- (3 BLINK with the main LEDs as confirmation for choosing setting 3) ---
 * 		- 1 BLINK --- (long button press) --- The blue indicator light flashes 10 times rapidly and the programming interface is exited.
@@ -73,9 +76,9 @@
 *	2 BLINK (Power source, The LEDs will dim down at the end of the battery capacity.
 *	         On an empty battery the lamp latches into a ~2 W reserve ("get home") mode
 *	         after two quick dips of the main beam; replacing the battery releases it.)
-*		1 BLINK: 3S Li-ion Pack (9 V -> 10% lED power, reserve at 8.7 V) (default)
-*		2 BLINK: 4S Li-ion Pack (12 V -> 10% lED power, reserve at 11.6 V)
-*		3 BLINK: 12V Lead Acid battery (11.5 V -> 10% lED power, reserve at 10.5 V)
+*		1 BLINK: 3S Li-ion Pack (dims from 9.6 V down to 5% LED power at 8.7 V, then reserve) (default)
+*		2 BLINK: 4S Li-ion Pack (dims from 12.8 V down to 5% LED power at 11.6 V, then reserve)
+*		3 BLINK: 12V Lead Acid battery (dims from 11.5 V down to 5% LED power at 10.5 V, then reserve)
 *		4 BLINK: DC Source (7 V - 20 V, no reserve mode)
 *
 *	3 BLINK (Start-up sequence)
@@ -93,7 +96,7 @@
 *		3 BLINK: Indicator LED off
 *
 *	6 BLINK (Factory reset)
-*		1 BLINK: Reset all parameters to Default?  YES
+*		1 BLINK: Reset all parameters to Default?  YES (also removes all paired phones)
 *		2 BLINK: Reset all parameters to Default?  NO
 *
 *	7 BLINK (Version info)
@@ -105,16 +108,29 @@
 *	Line-based commands over the transparent UART BLE service (lines end
 *	with CR or LF). Used by the AxxBeam Android app.
 *
-*	__SHORTPRESS__          Acts as a short button press
-*	__LONGPRESS__           Acts as a long button press
+*	Commands marked [S] control the lamp and are only accepted with the
+*	signature of a paired phone, see ble_auth.h for the format. Unsigned:
+*	"AUTHERR:PAIR" ("SETERR:PAIR" for __SET__). Wrong signature: "AUTHERR:SIG".
+*
+*	__SHORTPRESS__      [S] Acts as a short button press
+*	__LONGPRESS__       [S] Acts as a long button press
 *	__VERSION__             Reply: "AxxBeam Version: <major>.<minor>"
 *	__HEALTH__              Reply: one line with the health log
-*	__OTA__                 Reset into the resident bootloader for a BLE firmware update
+*	__OTA__                 Reset into the resident bootloader for a BLE firmware update.
+*	                        Refused while the light is on, and must be confirmed with a
+*	                        short press on the lamp's own button within 12 s.
 *	__GETSET__              Reply: "SETTINGS:a,b,c,d,e,f" (current settings)
-*	__SET__:a,b,c,d,e,f     Validate, save to flash and apply the settings
+*	__PAIR__:<id>           Pair a phone. id = 8 hex digits chosen by the app. Refused
+*	                        while the light is on; must be confirmed with a short press
+*	                        on the lamp's own button within 12 s (blue LED: double
+*	                        flashes). Reply: "PAIR:PRESS", then "PAIRED:<slot>,<key>,<tag>"
+*	                        or "PAIRERR:<ID|LIGHT|BUSY|WAIT|RNG|SAVE|CANCEL>"
+*	__AUTH__:<id>           Reply: "AUTH:<slot, or - if not paired>,<nonce>,<last counter>,
+*	                        <bootloader: 2 = 4.6 or newer, 1 = older>", "AUTH:ERR"
+*	__SET__:a,b,c,d,e,f [S] Validate, save to flash and apply the settings
 *	                        immediately (no reboot). Reply: "SETOK:..." with
 *	                        the values read back from flash after saving, or
-*	                        "SETERR:<PARSE|RANGE|SAVE>" and nothing changed.
+*	                        "SETERR:<PARSE|RANGE|SAVE|PAIR>" and nothing changed.
 *
 *	Settings word layout (a..f above; a..e use the blink menu numbering):
 *	[0] Power modes (1-7)          [1] Power source (1-4)
@@ -140,6 +156,7 @@
 #include "moving_average.h"
 #include "TMP1075.h"
 #include "flash.h"
+#include "ble_auth.h"
 
 /* USER CODE END Includes */
 
@@ -156,9 +173,6 @@
  * BLE setup, settings menu, main loop). Cannot be stopped once started. */
 #define WATCHDOG_KICK() (IWDG->KR = 0x0000AAAAU)
 
-/* Magic value in a backup register requesting a jump to the ROM bootloader
- * on the next boot, before the watchdog is started (the IWDG would reset
- * the bootloader in the middle of an OTA flash otherwise). */
 /* Hand-off to the resident AxxBeam bootloader (flash pages 0-7) for an OTA
  * update. On __OTA__ the app writes this magic to backup register 0 and resets;
  * the bootloader, which runs first on every boot, sees it and enters OTA-receive
@@ -167,6 +181,26 @@
  * match AxxBeam_bootloader/bl_layout.h. */
 #define OTA_REQUEST_MAGIC     0x07A00007U
 #define BKP_BOOT_ATTEMPTS_IDX 1U
+/* Written by the bootloader on every boot. MENU: the button was held at power-on
+ * and released again, open the settings menu. NONE: normal start. Anything else:
+ * a bootloader older than 4.6, which does not know this register. */
+#define BKP_BOOT_REQUEST_IDX  2U
+#define BOOT_REQUEST_MENU     0x3E9B0001U
+#define BOOT_REQUEST_NONE     0x3E9B0000U
+
+/* __OTA__ and __PAIR__ must be confirmed with the lamp's own button. The
+ * app sends its last PING ~15.5 s after __OTA__; leave time for the reset and
+ * the bootloader's image check. */
+#define BUTTON_CONFIRM_MS     12000U
+/* A stranger could keep asking until somebody happens to press the button. After
+ * this many unconfirmed requests, further ones are refused for a while (or until
+ * the lamp is unplugged). */
+#define CONFIRM_MAX_REQUESTS  3
+#define CONFIRM_LOCKOUT_MS    600000U
+
+/* SOS: how long an element must have been lit before the battery voltage is a
+ * loaded reading (the voltage moving average spans ~15 ms). */
+#define SOS_VOLTAGE_SETTLE_MS 50U
 
 /* The application is linked to start at flash page 8; the bootloader occupies
  * pages 0-7. Must match the application linker script and bl_layout.h. */
@@ -177,12 +211,21 @@
  * 100 % and has no effect. */
 #define THERMAL_KP 10.0f  // % power per degC of temperature error
 #define THERMAL_KI 0.5f   // % power per degC per second
+/* The limiter must not leave a rider in the dark: it keeps this much power up
+ * to 90 degC, then takes it back evenly to nothing at the cutoff. */
+#define THERMAL_FLOOR 5.0f         // % power
+#define THERMAL_CUTOFF_TEMP 95.0f  // degC
 
+/* The TMP1075 has a new value every ~28 ms; reading it faster is pointless. */
+#define TEMP_READ_INTERVAL_MS 50U
 /* Temperature sensor fault handling: after this many consecutive failed
- * reads the sensor is considered dead. Over-temperature protection is
+ * reads (0.5 s) the sensor is considered dead. Over-temperature protection is
  * blind without it, so power is limited to a safe ceiling and the status
- * LED blinks rapidly. */
-#define TEMP_SENSOR_FAULT_LIMIT 50
+ * LED blinks rapidly. A dead sensor is tried less often (a stuck I2C bus blocks
+ * for up to 100 ms per try) and must work for 1 s before it is trusted again. */
+#define TEMP_SENSOR_FAULT_LIMIT 10
+#define TEMP_SENSOR_GOOD_READS 20
+#define TEMP_RETRY_INTERVAL_MS 500U
 #define TEMP_FAULT_POWER_CEILING 20.0f  // % power allowed with a dead sensor
 
 /* Battery reserve ("get home") mode: when the battery stays below its
@@ -200,11 +243,13 @@
 #define HEALTH_MAGIC 0x48501001U
 
 /* Boot flags page (FLASH_USER_FIRST_START_ADDR). Word 0: first-boot init
- * done. Word 1: RN4870/71 setup verified end-to-end. Both words live in
- * the same flash page and must always be written together: a page write
- * erases the whole page first. */
+ * done. Word 1: RN4870/71 setup verified end-to-end. Then the table of paired
+ * phones. All live in the same flash page and must always be written together
+ * (boot_page_save): a page write erases the whole page first. */
 #define FIRST_BOOT_MAGIC 0xAAAAAAAAU
 #define BLE_SETUP_DONE_MAGIC 0xB1E5E701U
+#define BOOT_FLAG_WORDS 2
+#define FLASH_USER_PAIRING_ADDR (FLASH_USER_FIRST_START_ADDR + BOOT_FLAG_WORDS*8) // one word per 8 bytes
 
 /* USER CODE END PD */
 
@@ -232,48 +277,21 @@ UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 uint8_t major_version = 4;
-uint8_t minor_version = 5;
-
-/* Debug variables */
-uint8_t time = 1;
-uint8_t ON = 0;
-uint8_t P = 5;
-uint8_t P_red = 0;
-
-/* Timing constants */
+uint8_t minor_version = 7;
 
 char buffer[40]; //Buffer for UART print
-uint8_t UART1_rxBuffer[12] = {0};
-uint8_t rx_flag = 0;
-uint8_t byte, rx; //Was previously char
+uint8_t byte; // one received character
 volatile int line_valid = 0;
-#define LINEMAX 40 // Maximal allowed/expected line length
+#define LINEMAX 96 // Longer than any command (signed __SET__: 53) plus LINE_DROP
+#define LINE_DROP 32 // Oldest characters discarded when the line is full
 static char line_buffer[LINEMAX]; // Holding buffer with space for terminating NUL
 static char rx_buffer[LINEMAX]; // Local holding buffer to build line
-
-/* UART send buffers */
-#define MAX_BUFFER_LEN 250
-uint8_t UART_transmit_buffer[MAX_BUFFER_LEN];
-uint8_t UART_packet_index = 0;
-uint8_t UART_packet_length = 0;
 
 float temperatureLightReduction = 0.0;
 float voltageLightReduction = 0.0;
 
 uint32_t status_previousMillis = 0;
 uint32_t status_Interval = 500;           // interval at which to send status messages
-
-uint32_t blink_previousMillis = 0;
-uint32_t blink_Interval = 1000;
-
-uint32_t previous_millis_debug = 0;
-uint32_t interval_debug = 50;
-
-uint32_t SOSmode_previousMillis = 0;
-uint32_t SOSmode_delay = 3000;
-
-static uint32_t next_blink_number = 1;
-static uint32_t next_pulse_length = 50;
 
 float lowVoltage = 7.2;
 float minVoltage = 7.0;
@@ -286,7 +304,8 @@ uint8_t ReserveMode = 0;
 uint8_t reserve_below = 0;
 uint32_t reserve_belowSinceMillis = 0;
 
-float LedPower = 0.0;
+float LedPower = 0.0;          // output after all limits
+float requestedPower = 0.0;    // what was asked for, before the limits
 const float *LedPowerArray;
 uint8_t LedPowerArrayLenght;
 uint8_t arrayIndex = 0;
@@ -316,14 +335,26 @@ uint32_t LowVoltageBlink_previousMillis = 0;
 uint16_t LowVoltageBlink_pulse_Interval = 100;
 
 
-#define BUS_VOLTAGE_FACTOR 0.00488281084
-#define LED_CURRENT_FACTOR 29.7
+#define BUS_VOLTAGE_FACTOR 0.00488281084f
+#define LED_CURRENT_FACTOR 29.7f
 
 float Current_SetCurrentPercent = 0;
 
 uint8_t shortPress=0;
 uint8_t longPress=0;
-uint8_t longPressSOS=0;
+uint8_t physicalShortPress=0;       // like shortPress, but never set by BLE commands
+
+enum {CONFIRM_NONE, CONFIRM_OTA, CONFIRM_PAIR};
+uint8_t confirm_pending = CONFIRM_NONE; // command waiting for the lamp's own button
+uint32_t confirm_sinceMillis = 0;
+uint8_t confirm_requests = 0;           // requests since the last confirmed one
+uint32_t pair_id = 0;                   // phone waiting to be paired
+volatile uint8_t ble_link_changed = 0;  // a phone connected or disconnected
+
+uint8_t ble_configured = 0;             // BLE module setup verified
+uint8_t ble_setup_pending = 0;          // set the module up when the light is off
+uint8_t ble_setup_aborted = 0;          // the button was pressed during setup
+uint8_t bootloader_generation = 1;      // 2: bootloader 4.6 or newer
 
 uint8_t Pressed=0;
 uint8_t Pressed_SOSmode=0;
@@ -345,7 +376,7 @@ uint32_t Flash_Rx_Data[6];
 uint32_t Flash_Tx_Data[6];
 
 
-uint16_t statusLedArr_pulse[230] = {0,26,52,78,105,131,157,184,210,236,263,289,315,342,368,394,421,447,473,
+static const uint16_t statusLedArr_pulse[230] = {0,26,52,78,105,131,157,184,210,236,263,289,315,342,368,394,421,447,473,
 		500,500,473,447,421,394,368,342,315,289,263,236,210,184,157,131,105,78,52,26,
 		0,0,42,84,126,168,210,252,294,336,378,421,463,505,547,589,631,673,715,757,
 		800,800,786,772,759,745,732,719,706,693,680,668,655,643,630,618,606,594,582,571,
@@ -389,7 +420,7 @@ uint16_t statusLedArr_pulse[230] = {0,26,52,78,105,131,157,184,210,236,263,289,3
 	print(len(arr))
 	*/
 
-uint16_t statusLedArr_breath[600] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,2,2,3,
+static const uint16_t statusLedArr_breath[600] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,2,2,3,
 		4,4,5,6,7,8,9,10,11,12,13,14,16,17,18,20,21,23,24,26,27,
 		29,31,33,34,36,38,40,42,44,47,49,51,53,56,58,60,63,65,68,71,73,
 		76,79,82,84,87,90,93,96,99,103,106,109,112,116,119,123,126,130,133,137,141,
@@ -449,7 +480,12 @@ uint16_t statusLedArr_breath[600] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,2,2,3,
 	print(len(arr))
 	*/
 
-uint8_t SOS_morse[40] = {0,1,0,1,0,1,0,0,0,1,1,1,0,0,0,1,1,1,0,0,0,1,1,1,0,0,0,1,0,1,0,1,0,0,0,0,0,0,0,0};
+/* "SOS" in Morse units: dot 1, dash 3, gap inside a letter 1, between letters 3,
+ * before the repeat 7. */
+static const uint8_t SOS_morse[] = {
+	1,0,1,0,1,             0,0,0,
+	1,1,1,0,1,1,1,0,1,1,1, 0,0,0,
+	1,0,1,0,1,             0,0,0,0,0,0,0};
 
 typedef enum {
     ST_IDLE,
@@ -483,7 +519,6 @@ static const SettingsMenuDef settings_menus[SETTINGS_MENU_COUNT] = {
 
 #define ADC1_BUF_LEN 80
 uint16_t adc1_buf[ADC1_BUF_LEN];
-float pcbTemperature_temp;
 
 struct sensor_values_struct {
 	float pcbTemperature;
@@ -547,6 +582,7 @@ static void MX_TIM3_Init(void);
 static void MX_I2C2_Init(void);
 static void MX_USART2_UART_Init(void);
 /* USER CODE BEGIN PFP */
+void debugPrintln(UART_HandleTypeDef *huart, char _out[]);
 
 /* USER CODE END PFP */
 
@@ -592,30 +628,134 @@ void clear_boot_attempts(void){
 	(&TAMP->BKP0R)[BKP_BOOT_ATTEMPTS_IDX] = 0;
 }
 
+/* ------------------------- Pairing -------------------------- */
+
+/* Fill data from the hardware random generator. Returns 0 if it does not work;
+ * data must not be used then. The generator only runs during the call. */
+static uint8_t random_bytes_once(uint8_t *data, uint32_t length){
+	uint8_t ok = 1;
+	uint32_t previous = 0;
+	uint32_t start = HAL_GetTick();
+
+	__HAL_RCC_HSI48_ENABLE();
+	while (!(RCC->CRRCR & RCC_CRRCR_HSI48RDY)){
+		if (HAL_GetTick() - start > 10){
+			__HAL_RCC_HSI48_DISABLE();
+			return 0;
+		}
+	}
+	__HAL_RCC_RNG_CONFIG(RCC_RNGCLKSOURCE_HSI48);
+	__HAL_RCC_RNG_CLK_ENABLE();
+	RNG->SR = 0;
+	RNG->CR = RNG_CR_RNGEN;
+
+	// The first word only primes the check that the output keeps changing
+	for (uint32_t i = 0; ok && i < 1 + (length + 3)/4; i++){
+		start = HAL_GetTick();
+		while (!(RNG->SR & RNG_SR_DRDY) && HAL_GetTick() - start <= 10){}
+		uint32_t status = RNG->SR;
+		uint32_t word = RNG->DR;
+		if (!(status & RNG_SR_DRDY) || word == 0 || word == previous
+				|| (status & (RNG_SR_SECS | RNG_SR_CECS | RNG_SR_SEIS | RNG_SR_CEIS))){
+			ok = 0;
+		}
+		else if (i > 0){
+			uint32_t offset = (i - 1)*4;
+			uint32_t n = (length - offset < 4) ? length - offset : 4;
+			memcpy(data + offset, &word, n);
+		}
+		previous = word;
+	}
+
+	RNG->CR = 0;
+	__HAL_RCC_RNG_CLK_DISABLE();
+	__HAL_RCC_HSI48_DISABLE();
+	return ok;
+}
+
+uint8_t random_bytes(uint8_t *data, uint32_t length){
+	for (int i = 0; i < 3; i++){ // a noise source error can be temporary
+		if (random_bytes_once(data, length)){
+			return 1;
+		}
+	}
+	return 0;
+}
+
+void nonce_create(void){
+	uint8_t nonce[8];
+	if (random_bytes(nonce, sizeof(nonce))){
+		auth_set_nonce(nonce);
+	}
+}
+
+/* Start waiting for the lamp's button. Returns 0 if there were too many
+ * unconfirmed requests. A window that is already open is not extended. */
+uint8_t confirm_start(uint8_t what){
+	if (confirm_pending == what){
+		return 1;
+	}
+	if (confirm_requests >= CONFIRM_MAX_REQUESTS){
+		if (HAL_GetTick() - confirm_sinceMillis < CONFIRM_LOCKOUT_MS){
+			return 0;
+		}
+		confirm_requests = 0;
+	}
+	confirm_requests++;
+	confirm_pending = what;
+	confirm_sinceMillis = HAL_GetTick();
+	return 1;
+}
+
+/* Write the whole boot page: flags and paired phones. If power is lost during
+ * the write, the next start sees a first boot: valid settings are kept, the BLE
+ * module is set up again and the phones must be paired again. Returns 0 if
+ * writing failed. */
+uint8_t boot_page_save(void){
+	uint32_t page[BOOT_FLAG_WORDS + AUTH_TABLE_WORDS];
+	page[0] = FIRST_BOOT_MAGIC;
+	page[1] = ble_configured ? BLE_SETUP_DONE_MAGIC : 0x00000000;
+	memcpy(page + BOOT_FLAG_WORDS, auth_table(), sizeof(AuthTable));
+	return Flash_Write_Data(FLASH_USER_FIRST_START_ADDR, page, BOOT_FLAG_WORDS + AUTH_TABLE_WORDS) == 0;
+}
+
+void pairing_load(void){
+	AuthTable stored;
+	Flash_Read_Data(FLASH_USER_PAIRING_ADDR, (uint32_t *)&stored, AUTH_TABLE_WORDS);
+	auth_load(&stored);
+}
+
+/* The button confirmed the pairing: create a key, store it, then send it */
+void pairing_complete(void){
+	uint8_t key[AUTH_KEY_BYTES];
+	char reply[AUTH_REPLY_MAX];
+	int slot = auth_slot_for(pair_id);
+
+	if (!random_bytes(key, sizeof(key))){
+		debugPrintln(&huart1, "PAIRERR:RNG");
+		return;
+	}
+	auth_set_key(slot, pair_id, key);
+	boot_page_save();
+	pairing_load(); // from now on use what flash really holds
+	if (auth_find(pair_id) != slot || memcmp(auth_table()->slot[slot].key, key, sizeof(key)) != 0){
+		debugPrintln(&huart1, "PAIRERR:SAVE");
+		return;
+	}
+	if (ble_link_changed){ // somebody else may be connected now
+		debugPrintln(&huart1, "PAIRERR:CANCEL");
+		return;
+	}
+	auth_reply_paired(reply, slot);
+	debugPrintln(&huart1, reply);
+}
+
 /* --------------------- Settings storage --------------------- */
 
 /* The 6 setting words are stored followed by a CRC word. A CRC mismatch
  * (erased, corrupt or pre-CRC flash content) falls back to defaults. */
 uint32_t settings_crc(uint32_t *data){
 	return HAL_CRC_Calculate(&hcrc, data, SETTINGS_WORDS*4); // length in bytes
-}
-
-void settings_save(uint32_t *data){
-	uint32_t block[SETTINGS_WORDS + 1];
-	memcpy(block, data, SETTINGS_WORDS*4);
-	block[SETTINGS_WORDS] = settings_crc(block);
-	Flash_Write_Data(FLASH_USER_SETTINGS_ADDR, block, SETTINGS_WORDS + 1);
-}
-
-/* Returns 1 and fills data when the stored settings are valid, else 0 */
-uint8_t settings_load(uint32_t *data){
-	uint32_t block[SETTINGS_WORDS + 1];
-	Flash_Read_Data(FLASH_USER_SETTINGS_ADDR, block, SETTINGS_WORDS + 1);
-	if (settings_crc(block) != block[SETTINGS_WORDS]){
-		return 0;
-	}
-	memcpy(data, block, SETTINGS_WORDS*4);
-	return 1;
 }
 
 /* Valid option range for each settings word (see the file header). Word 5
@@ -631,6 +771,75 @@ uint8_t settings_values_valid(const uint32_t *data){
 		}
 	}
 	return 1;
+}
+
+/* A second copy lives behind the last power index in page 63. The two pages are
+ * never written at the same time, so losing power while one is being written
+ * leaves the other intact: the lamp must not forget its battery type. */
+#define SETTINGS_BACKUP_ADDR (FLASH_USER_LAST_POWER_ADDR + 8) // word 0 is the last power index
+
+/* Returns 1 and fills data when the copy at addr is intact, else 0 */
+static uint8_t settings_read_copy(uint32_t addr, uint32_t *data){
+	uint32_t block[SETTINGS_WORDS + 1];
+	Flash_Read_Data(addr, block, SETTINGS_WORDS + 1);
+	if (settings_crc(block) != block[SETTINGS_WORDS] || !settings_values_valid(block)){
+		return 0;
+	}
+	memcpy(data, block, SETTINGS_WORDS*4);
+	return 1;
+}
+
+/* Returns 1 and fills data when stored settings were found, else 0 */
+uint8_t settings_load(uint32_t *data){
+	return settings_read_copy(FLASH_USER_SETTINGS_ADDR, data) || settings_read_copy(SETTINGS_BACKUP_ADDR, data);
+}
+
+/* Write page 63: the last power index and the copy of the settings */
+void lastPower_save(uint32_t index){
+	uint32_t block[1 + SETTINGS_WORDS + 1];
+	block[0] = index;
+	if (settings_load(block + 1)){
+		block[1 + SETTINGS_WORDS] = settings_crc(block + 1);
+		Flash_Write_Data(FLASH_USER_LAST_POWER_ADDR, block, 1 + SETTINGS_WORDS + 1);
+	}
+	else{
+		Flash_Write_Data(FLASH_USER_LAST_POWER_ADDR, block, 1);
+	}
+}
+
+static uint8_t settings_copy_is(uint32_t addr, const uint32_t *data){
+	uint32_t stored[SETTINGS_WORDS];
+	return settings_read_copy(addr, stored) && memcmp(stored, data, sizeof(stored)) == 0;
+}
+
+/* Save both copies, each only if it changes, and check what flash now holds.
+ * Returns 0 if saving failed; settings_load() then still finds the old ones. */
+uint8_t settings_store(const uint32_t *data){
+	if (!settings_copy_is(FLASH_USER_SETTINGS_ADDR, data)){
+		uint32_t block[SETTINGS_WORDS + 1];
+		memcpy(block, data, SETTINGS_WORDS*4);
+		block[SETTINGS_WORDS] = settings_crc(block);
+		Flash_Write_Data(FLASH_USER_SETTINGS_ADDR, block, SETTINGS_WORDS + 1);
+		if (!settings_copy_is(FLASH_USER_SETTINGS_ADDR, data)){
+			return 0;
+		}
+	}
+	if (!settings_copy_is(SETTINGS_BACKUP_ADDR, data)){
+		uint32_t index;
+		Flash_Read_Data(FLASH_USER_LAST_POWER_ADDR, &index, 1);
+		lastPower_save(index);
+	}
+	return 1;
+}
+
+/* Fill data with settings to use after the stored ones were lost. The defaults
+ * assume a 3S pack, whose low thresholds would over-discharge a 4S pack: above
+ * 13 V it cannot be 3S (12.6 V full), so use the 4S thresholds. */
+void settings_fallback(uint32_t *data){
+	memcpy(data, settings_data_default, SETTINGS_WORDS*4);
+	if (sensor_values.batteryVoltage > 13.0f){
+		data[1] = 2;
+	}
 }
 
 /* Parse the comma separated value list of a __SET__ command. Returns 1 and
@@ -657,7 +866,7 @@ uint8_t settings_parse_list(const char *s, uint32_t *values){
 	return *s == '\0';
 }
 
-void ramp_LedPower(float from, float to, uint32_t duration_ms); // defined below
+void ramp_LedPower(float to, uint32_t duration_ms); // defined below
 
 /* Power mode tables (setting word 0). Must have static storage:
  * LedPowerArray keeps pointing at the selected table. */
@@ -675,7 +884,6 @@ static const float powerModeArray_7[1] = {5};
  * ST_IDLE/ST_RUN state, restoring the last power step) stay in main(). */
 void apply_settings(void){
 	uint8_t was_running = (activeState == ST_RUN);
-	float previous_power = LedPower;
 
 	switch (Flash_Rx_Data[0]){
 		case 1:  LedPowerArray = powerModeArray_1; LedPowerArrayLenght = 5; break;
@@ -692,20 +900,23 @@ void apply_settings(void){
 		// The current power step does not exist in the new power mode list
 		arrayIndex = 0;
 	}
-	if (was_running && !SOSmode && LedPowerArray[arrayIndex] != previous_power){
+	if (was_running && !SOSmode && LedPowerArray[arrayIndex] != requestedPower){
 		// The brightness target changed while the light is on: ramp to it like
 		// every other transition instead of stepping instantly (e.g. 5% -> 100%
 		// would otherwise blind the rider).
-		ramp_LedPower(previous_power, LedPowerArray[arrayIndex], 400);
+		ramp_LedPower(LedPowerArray[arrayIndex], 400);
 	}
 
 	// Power source: dimming thresholds plus the reserve mode thresholds.
+	// Dimming runs linearly from full power at lowVoltage to 5 % at minVoltage.
 	// Reserve latches at ~2.9 V/cell under load and releases only at a
 	// voltage an empty pack cannot rebound to (i.e. battery replaced).
+	// minVoltage must not be below reserveVoltage: the reserve mode would cut
+	// in half way down the dimming curve, as a sudden drop to 2 %.
 	switch (Flash_Rx_Data[1]){
 		case 2: // 4S Li-ion
-			lowVoltage = 12;
-			minVoltage = 10;
+			lowVoltage = 12.8;
+			minVoltage = 11.6;
 			reserveVoltage = 11.6;
 			reserveReleaseVoltage = 14.2;
 			break;
@@ -723,8 +934,8 @@ void apply_settings(void){
 			break;
 		case 1: // 3S Li-ion
 		default:
-			lowVoltage = 9;
-			minVoltage = 8.1;
+			lowVoltage = 9.6;
+			minVoltage = 8.7;
 			reserveVoltage = 8.7;
 			reserveReleaseVoltage = 10.7;
 			break;
@@ -770,6 +981,8 @@ void health_load(void){
 		health.max_temperature_dC = -400; // -40.0 degC
 		health.min_voltage_mV = 99000;    // "no reading yet"
 	}
+	// Without this the 30-minute rule in health_task fires on every power-up
+	health_saved_minutes = health.on_minutes;
 }
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart){
@@ -795,13 +1008,26 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart){
                 rx_index = 0;     // reset buffer
             }
         }
-        else{
-            if (rx_index < LINEMAX - 1){
-                rx_buffer[rx_index++] = rx;
+        else if (rx >= 0x20 && rx <= 0x7E){
+            // Printable characters only. After a refused __OTA__ the phone still
+            // sends binary PING frames; their NUL bytes would hide the next
+            // command from strstr.
+            if (rx_index == LINEMAX - 1){
+                // Full: drop the oldest characters. The RN4871 sends its status
+                // strings (%CONNECT..%, %CONN_PARAM..%) without a line end, so
+                // they pile up in front of the next command. Commands are
+                // searched with strstr: leading garbage is harmless, but
+                // restarting the buffer here would cut a command in two.
+                memmove(rx_buffer, rx_buffer + LINE_DROP, LINEMAX - 1 - LINE_DROP);
+                rx_index -= LINE_DROP;
             }
-            else{
-                // overflow → reset or ignore
-                rx_index = 0;
+            rx_buffer[rx_index++] = rx;
+
+            // Another phone may be on the link now: see confirm_pending. A phone
+            // can fake these strings, but gains nothing by it.
+            if ((rx == '%' && rx_index >= 12 && memcmp(rx_buffer + rx_index - 12, "%DISCONNECT%", 12) == 0)
+                || (rx == ',' && rx_index >= 9 && memcmp(rx_buffer + rx_index - 9, "%CONNECT,", 9) == 0)){
+                ble_link_changed = 1;
             }
         }
     }
@@ -881,7 +1107,11 @@ float powerReduction(float powerRequest){
 		}
 		thermal_previousMillis = now;
 	}
-	float thermalCeiling = clamp(thermal_integrator + THERMAL_KP*error, 0.0f, 100.0f);
+	float thermalFloor = clamp(THERMAL_CUTOFF_TEMP - sensor_values.pcbTemperature, 0.0f, THERMAL_FLOOR);
+	if (temp_read_failures >= TEMP_SENSOR_FAULT_LIMIT){
+		thermalFloor = THERMAL_FLOOR; // the last reading says nothing any more: do not stay dark on it
+	}
+	float thermalCeiling = clamp(thermal_integrator + THERMAL_KP*error, thermalFloor, 100.0f);
 
 	// With a dead temperature sensor the reading is frozen and the
 	// protection is blind: allow only a safe power level.
@@ -905,7 +1135,7 @@ float powerReduction(float powerRequest){
 	thermal_was_limiting = (temperatureLightReduction > 0.0f);
 
 	//CHECK IF CURRENT SHOULD BE REDUCED DUE TO LOW VOLTAGE
-	if (sensor_values.batteryVoltage < lowVoltage){
+	if (sensor_values.batteryVoltage < lowVoltage && powerRequest > 5){
 		voltageLightReduction = (powerRequest-5)*((lowVoltage-sensor_values.batteryVoltage)/(lowVoltage-minVoltage));
 		if ((powerRequest - voltageLightReduction) < 5){
 			voltageLightReduction = powerRequest - 5;
@@ -999,24 +1229,30 @@ float powerReduction(float powerRequest){
 	return LedPower;
 }
 
-/* Smoothly ramp the LED power from one level to another over duration_ms.
- * The ramp is linear in perceived lightness (CIE: perception ~ cube root
- * of output), so the transition looks even to the eye instead of
- * front-loaded. Every step passes through powerReduction, so the thermal,
- * low-voltage and sensor-fault limits stay in force during the ramp. */
-void ramp_LedPower(float from, float to, uint32_t duration_ms){
-	WATCHDOG_KICK();
-	if (duration_ms == 0){
-		SetDAC(powerReduction(to));
-		return;
-	}
-	float lightness_from = cbrtf(from);
+void GetSensorData(void); // defined below
+
+/* Smoothly ramp the LED power from the last requested level to a new one over
+ * duration_ms. The ramp is linear in perceived lightness (CIE: perception ~
+ * cube root of output), so the transition looks even to the eye instead of
+ * front-loaded. The sensors are read and every step passes through
+ * powerReduction, so the thermal, low-voltage and sensor-fault limits stay in
+ * force; a button press during the ramp is handled after it. */
+void ramp_LedPower(float to, uint32_t duration_ms){
+	float lightness_from = cbrtf(requestedPower);
 	float lightness_to = cbrtf(to);
-	for (uint32_t t = 0; t <= duration_ms; t++){
-		float lightness = lightness_from + (lightness_to - lightness_from)*((float)t/(float)duration_ms);
+	uint32_t start = HAL_GetTick();
+	uint32_t elapsed = (requestedPower == to) ? duration_ms : 0;
+
+	requestedPower = to;
+	while (elapsed < duration_ms){
+		WATCHDOG_KICK();
+		GetSensorData();
+		float lightness = lightness_from + (lightness_to - lightness_from)*((float)elapsed/(float)duration_ms);
 		SetDAC(powerReduction(lightness*lightness*lightness));
-		HAL_Delay(1);
+		__WFI(); // until the next millisecond at the latest
+		elapsed = HAL_GetTick() - start;
 	}
+	SetDAC(powerReduction(to));
 }
 
 //Returns the average of 40 n'th reading in the adc1_buf vector
@@ -1025,7 +1261,7 @@ float get_mean_ADC_reading(uint8_t index){
 	for(int n=index;n<80;n=n+2){
 		ADC_filter_Mean += adc1_buf[n];
 	}
-	return ADC_filter_Mean/40.0;
+	return ADC_filter_Mean/40.0f;
 }
 
 //Updates the PCB temperature in deg C. A failed I2C read is discarded so the
@@ -1034,13 +1270,28 @@ float get_mean_ADC_reading(uint8_t index){
 //the reading and blind the over-temperature protection, so powerReduction
 //limits the power once the failure count reaches TEMP_SENSOR_FAULT_LIMIT.
 void get_PCBTemp(){
+	static uint32_t previousMillis = 0;
+	static uint8_t good_reads = 0;
+	uint8_t faulty = (temp_read_failures >= TEMP_SENSOR_FAULT_LIMIT);
+
+	if (HAL_GetTick() - previousMillis < ((faulty && good_reads == 0) ? TEMP_RETRY_INTERVAL_MS : TEMP_READ_INTERVAL_MS)){
+		return;
+	}
 	float temperature = TMP1075_Read_Temperature(&hi2c2);
+	previousMillis = HAL_GetTick();
+
 	if (temperature > TMP1075_READ_ERROR + 1.0f){
 		sensor_values.pcbTemperature = Moving_Average_Compute(temperature, &temperature_filterStruct);
-		temp_read_failures = 0;
+		if (!faulty || ++good_reads >= TEMP_SENSOR_GOOD_READS){
+			temp_read_failures = 0;
+			good_reads = 0;
+		}
 	}
-	else if (temp_read_failures < TEMP_SENSOR_FAULT_LIMIT){
-		temp_read_failures++;
+	else{
+		good_reads = 0;
+		if (!faulty){
+			temp_read_failures++;
+		}
 	}
 }
 
@@ -1048,8 +1299,10 @@ void get_BusAndBatteryVoltage(){
 	// Get the DC voltage, reduce by voltage drop (approx 0.4 V at full power)
 	//Index 1 is bus Voltage
 	sensor_values.busVoltage = Moving_Average_Compute(get_mean_ADC_reading(1), &voltage_filterStruct)*BUS_VOLTAGE_FACTOR;
-	sensor_values.esitmatedBusCurrent = (Current_SetCurrentPercent*0.9)/sensor_values.busVoltage;
-	sensor_values.batteryVoltage = sensor_values.busVoltage + sensor_values.esitmatedBusCurrent*0.06;
+	// No current flows while the LED driver is disabled (e.g. between SOS flashes)
+	float currentPercent = (HAL_GPIO_ReadPin(ENABLE_GPIO_Port, ENABLE_Pin) == GPIO_PIN_SET) ? Current_SetCurrentPercent : 0.0f;
+	sensor_values.esitmatedBusCurrent = (currentPercent*0.9f)/sensor_values.busVoltage;
+	sensor_values.batteryVoltage = sensor_values.busVoltage + sensor_values.esitmatedBusCurrent*0.06f;
 }
 
 void get_HallButtonState(){
@@ -1063,6 +1316,27 @@ void get_HallButtonState(){
 		sensor_values.buttonState = 1;
 		HAL_GPIO_WritePin(GPIOA, RED_LED_Pin, SET);
 	}
+}
+
+/* Fill the filters with real readings, so that they are right from the start */
+void sensors_init(void){
+	Moving_Average_Init(&temperature_filterStruct, 10);
+	Moving_Average_Init(&voltage_filterStruct, 20);
+	Moving_Average_Init(&button_filterStruct, 10);
+
+	temp_read_failures = TEMP_SENSOR_FAULT_LIMIT;
+	for (int i = 0; i < 3 && temp_read_failures > 0; i++){
+		float temperature = TMP1075_Read_Temperature(&hi2c2);
+		if (temperature > TMP1075_READ_ERROR + 1.0f){
+			sensor_values.pcbTemperature = temperature;
+			temp_read_failures = 0;
+		}
+	}
+	Moving_Average_Set_Value(sensor_values.pcbTemperature, &temperature_filterStruct);
+	Moving_Average_Set_Value(get_mean_ADC_reading(1), &voltage_filterStruct);
+	Moving_Average_Set_Value(get_mean_ADC_reading(0), &button_filterStruct);
+	get_BusAndBatteryVoltage();
+	get_HallButtonState();
 }
 
 void blink_mainLED(uint32_t blink_number, uint32_t pulse_on_length, uint32_t pulse_off_length, float power){
@@ -1104,6 +1378,7 @@ void get_ButtonStatus(){
 		Pressed_SOSmode = 0;
 		if(pressDuration < SHORT_PRESS_TIME && pressDuration > DEBOUNCE_PRESS_TIME){
 			shortPress = 1;
+			physicalShortPress = 1;
 		}
 	}
 
@@ -1113,7 +1388,9 @@ void get_ButtonStatus(){
 		Pressed = 0;
 	}
 
-	if(sos_enabled && Pressed_SOSmode && (releasedTime<pressedTime ) && ((HAL_GetTick() - pressedTime) >= SOSMODE_PRESS_TIME) && activeState == ST_RUN){
+	// 4 s hold starts SOS whether the light was on or off: the long press at
+	// 800 ms has toggled it by now, and ST_IDLE switches to ST_RUN for SOS.
+	if(sos_enabled && Pressed_SOSmode && ((HAL_GetTick() - pressedTime) >= SOSMODE_PRESS_TIME)){
 		SOSmode=1;
 		SOS_pulse_index = 0;
 		Pressed_SOSmode = 0;
@@ -1143,7 +1420,7 @@ void settings_present_item(uint8_t item_number){
  *        main LEDs confirm with the option number and the top menu restarts.
  *  - Long press writes the pending settings to flash and exits.
  *  - Factory reset (menu 6, option 1 = YES) writes the default settings to
- *    flash and exits immediately. Option 2 = NO stores 0 and returns to the
+ *    flash, removes all paired phones and exits immediately. Option 2 = NO stores 0 and returns to the
  *    top menu.
  */
 void run_settings_menu(){
@@ -1196,8 +1473,15 @@ void run_settings_menu(){
 			else if (menu == SETTINGS_FACTORY_RESET_MENU && option == 0){
 				// Factory reset YES: write defaults to flash and exit
 				end_settings = 1;
-				blink_statusLED(20,50); // 20 rapid flashes as confirmation
-				settings_save(settings_data_default);
+				uint8_t saved = settings_store(settings_data_default);
+				auth_clear();
+				saved = boot_page_save() && saved;
+				if (saved){
+					blink_statusLED(20,50); // 20 rapid flashes as confirmation
+				}
+				else{
+					blink_statusLED(3,600); // 3 slow blinks: saving failed
+				}
 			}
 			else{
 				// Store the choice in the pending settings. Factory reset NO
@@ -1215,7 +1499,7 @@ void run_settings_menu(){
 		}
 
 		// Present the next item when the current one has been shown long enough
-		if (HAL_GetTick() - status_previousMillis >= SETTINGS_ITEM_INTERVAL){
+		if (!end_settings && HAL_GetTick() - status_previousMillis >= SETTINGS_ITEM_INTERVAL){
 			if (!in_submenu){
 				menu = (menu + 1) % SETTINGS_MENU_COUNT;
 				settings_present_item(menu + 1);
@@ -1229,11 +1513,19 @@ void run_settings_menu(){
 		// Long press: write the pending settings to flash and exit
 		if (longPress){
 			longPress = 0;
-			settings_save(Flash_Rx_Data);
 			end_settings = 1;
-			blink_statusLED(10,50); // 10 rapid flashes: leaving programming mode
+			if (settings_store(Flash_Rx_Data)){
+				blink_statusLED(10,50); // 10 rapid flashes: leaving programming mode
+			}
+			else{
+				blink_statusLED(3,600); // 3 slow blinks: saving failed
+			}
 		}
 	}
+
+	// The exit press may still be held: it must not go on to start SOS mode
+	Pressed = 0;
+	Pressed_SOSmode = 0;
 }
 
 void AnimateIdleLED(){
@@ -1270,13 +1562,14 @@ void get_lastPowerSetting(){
 	}
 	if(remember_power_plus_one){
 		arrayIndex = (arrayIndex + 1) % LedPowerArrayLenght;
-		Flash_Tx_Data[0] = arrayIndex;
-		Flash_Write_Data(FLASH_USER_LAST_POWER_ADDR, (uint32_t *)Flash_Tx_Data, 1);
-		HAL_Delay(10);
+		if (Flash_Tx_Data[0] != arrayIndex){
+			Flash_Tx_Data[0] = arrayIndex;
+			lastPower_save(arrayIndex);
+		}
 	}
 }
 
-void GetSensorData(){
+void GetSensorData(void){
 	get_PCBTemp();
 	get_BusAndBatteryVoltage();
 	get_ButtonStatus();
@@ -1339,6 +1632,14 @@ void debugPrintln(UART_HandleTypeDef *huart, char _out[]) {
 	debugPrint(huart, "\r\n");
 }
 
+/* Print a number with one decimal. printf with %f would add 10 kB to every update. */
+void debugPrintTenths(UART_HandleTypeDef *huart, char label[], float value){
+	char text[24];
+	long tenths = (long)(value*10.0f + (value < 0 ? -0.5f : 0.5f));
+	snprintf(text, sizeof(text), "%s%s%ld.%ld", label, tenths < 0 ? "-" : "", labs(tenths)/10, labs(tenths)%10);
+	debugPrint(huart, text);
+}
+
 void debugPrintDUO(UART_HandleTypeDef *huart, char _out1[], char _out2[]) {
 	debugPrint(huart, _out1);
 	debugPrint(huart, _out2);
@@ -1368,7 +1669,8 @@ void BLE_reset(){
 }
 
 /* Read the BLE UART until `token` is seen or `timeout_ms` passed. Received
- * bytes are echoed on the debug UART. Returns 1 on match, 0 on timeout. */
+ * bytes are echoed on the debug UART. Returns 1 on match, 0 on timeout or when
+ * the button is pressed: the light is more important than the setup. */
 int BLE_wait_for(const char *token, uint32_t timeout_ms){
 	uint32_t start = HAL_GetTick();
 	size_t match = 0;
@@ -1377,6 +1679,11 @@ int BLE_wait_for(const char *token, uint32_t timeout_ms){
 
 	while ((HAL_GetTick() - start) < timeout_ms){
 		WATCHDOG_KICK();
+		get_HallButtonState();
+		if (sensor_values.buttonState){
+			ble_setup_aborted = 1;
+			return 0;
+		}
 		if (HAL_UART_Receive(&huart1, &c, 1, 10) != HAL_OK){
 			continue;
 		}
@@ -1398,6 +1705,33 @@ int BLE_wait_for(const char *token, uint32_t timeout_ms){
 	return 0;
 }
 
+/* Wait, but give up at once when the button is pressed. Returns 0 then. */
+int BLE_delay(uint32_t ms){
+	uint32_t start = HAL_GetTick();
+	while ((HAL_GetTick() - start) < ms){
+		WATCHDOG_KICK();
+		get_HallButtonState();
+		if (sensor_values.buttonState){
+			ble_setup_aborted = 1;
+			return 0;
+		}
+		__WFI();
+	}
+	return 1;
+}
+
+/* blink_statusLED() that stops when the button is pressed */
+int BLE_blink(uint32_t blink_number, uint32_t blinkspeed){
+	int ok = 1;
+	for (uint32_t i = 0; i < blink_number && ok; i++){
+		SetStatusLED(1000);
+		ok = BLE_delay(20);
+		SetStatusLED(0);
+		ok = ok && BLE_delay(blinkspeed);
+	}
+	return ok;
+}
+
 /* Send one CR-terminated command and wait for the expected response. */
 int BLE_command(const char *cmd, const char *expect, uint32_t timeout_ms){
 	debugPrintTRIO(&huart2, "SEND: ", (char *)cmd, "\r\n");
@@ -1410,20 +1744,23 @@ int BLE_command(const char *cmd, const char *expect, uint32_t timeout_ms){
  * silence before the first '$' and takes no CR; the module prompts CMD>
  * once command mode is active. */
 int BLE_enter_command_mode(){
-	HAL_Delay(200);
+	if (!BLE_delay(200)){
+		return 0;
+	}
 	debugPrintDUO(&huart2, "SEND: ", "$$$\r\n");
 	debugPrint(&huart1, "$$$");
 	return BLE_wait_for("CMD>", 1000);
 }
 
 /* Configure the RN4870/71, verifying every response. Returns 1 when the
- * whole sequence was acknowledged by the module, 0 on any timeout (the
- * caller decides whether to persist the result or retry next boot).
+ * whole sequence was acknowledged by the module, 0 on any timeout or when
+ * the button was pressed (ble_setup_aborted).
  *
  * The module advertises with its factory MAC address; the app identifies
  * the lamp by the serialized device name (AxxBeam_XXXX), not by address. */
 int setup_BLE_module(){
 	int ok = 1;
+	ble_setup_aborted = 0;
 
 	/* Take the UART back from the byte-wise RX interrupt; setup owns it.
 	   Re-armed before returning. */
@@ -1434,7 +1771,7 @@ int setup_BLE_module(){
 	   boot banner is not fatal: the CMD> prompt below is the real check. */
 	BLE_reset();
 	BLE_wait_for("%REBOOT%", 3000);
-	blink_statusLED(1,300); // one blink
+	ok = !ble_setup_aborted && BLE_blink(1,300); // one blink
 
 	/* Factory reset first so nothing from an earlier (possibly
 	   interrupted) setup survives. SF,1 reboots the module immediately. */
@@ -1448,34 +1785,21 @@ int setup_BLE_module(){
 	ok = ok && BLE_command("SS,C0", "AOK", 1000);// Device Info + UART Transparent services
 	ok = ok && BLE_command("R,1", "%REBOOT%", 5000);// Reboot to apply settings
 
-	if (ok){
-		blink_statusLED(5,100); // 5 blinks: BLE module configured
-	}
-	else{
-		/* 3 slow blinks: BLE setup failed, retried next boot. Distinct from
-		   the 10 rapid flashes that mark entering/leaving programming mode. */
-		blink_statusLED(3,600);
+	if (!ble_setup_aborted){
+		/* 5 blinks: BLE module configured. 3 slow blinks: setup failed, retried
+		   next boot. The button only cuts the blinks short, the setup is over. */
+		if (ok){
+			BLE_blink(5,100);
+		}
+		else{
+			BLE_blink(3,600);
+		}
+		ble_setup_aborted = 0;
 	}
 
 	/* Discard anything still in the receiver before handing the UART back
 	   to the byte-wise interrupt: a byte arriving during the blink above
 	   would otherwise raise ORE on the first received byte. */
-	__HAL_UART_SEND_REQ(&huart1, UART_RXDATA_FLUSH_REQUEST);
-	__HAL_UART_CLEAR_FLAG(&huart1, UART_CLEAR_OREF);
-	HAL_UART_Receive_IT(&huart1, &byte, 1);
-	return ok;
-}
-
-int factory_reset_BLE_module(){
-	HAL_UART_AbortReceive(&huart1);
-	__HAL_UART_CLEAR_FLAG(&huart1, UART_CLEAR_OREF);
-
-	BLE_reset();
-	BLE_wait_for("%REBOOT%", 3000);
-
-	int ok = BLE_enter_command_mode();
-	ok = ok && BLE_command("SF,1", "%REBOOT%", 5000);
-
 	__HAL_UART_SEND_REQ(&huart1, UART_RXDATA_FLUSH_REQUEST);
 	__HAL_UART_CLEAR_FLAG(&huart1, UART_CLEAR_OREF);
 	HAL_UART_Receive_IT(&huart1, &byte, 1);
@@ -1532,6 +1856,7 @@ int main(void)
 
 	HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED);
 	HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc1_buf, ADC1_BUF_LEN);//Start ADC DMA
+	__HAL_DMA_DISABLE_IT(&hdma_adc1, DMA_IT_HT | DMA_IT_TC); // 1500 useless wake-ups per second
 	HAL_TIM_Base_Start(&htim3);//Start Indicator LED Timer
 	HAL_TIM_PWM_Start(&htim3,TIM_CHANNEL_2); //Start Indicator LED Pwm signal
 	HAL_OPAMP_Start(&hopamp1);//Start OPAMP
@@ -1540,18 +1865,7 @@ int main(void)
 
 	BLE_reset();
 
-	//Init Moving Average function
-	Moving_Average_Init(&temperature_filterStruct, 20);
-	Moving_Average_Init(&voltage_filterStruct, 20);
-	Moving_Average_Init(&button_filterStruct, 10);
-
-	/* Init and fill filter structures with initial values */
-	for (int i = 0; i<200;i++){
-		WATCHDOG_KICK();
-		get_PCBTemp();
-		get_BusAndBatteryVoltage();
-		get_HallButtonState();
-	}
+	sensors_init();
 
 	// Load the health log and count this power-up. The increment is
 	// persisted later by the rate-limited save in health_task: writing
@@ -1562,47 +1876,57 @@ int main(void)
 	health_dirty = 1;
 
   	// First boot after full chip erase, and BLE provisioning state
-  	Flash_Read_Data(FLASH_USER_FIRST_START_ADDR, Flash_Rx_Data, 2);
+  	Flash_Read_Data(FLASH_USER_FIRST_START_ADDR, Flash_Rx_Data, BOOT_FLAG_WORDS);
   	uint8_t first_boot = (Flash_Rx_Data[0] != FIRST_BOOT_MAGIC);
-  	uint8_t ble_configured = (Flash_Rx_Data[1] == BLE_SETUP_DONE_MAGIC);
+  	ble_configured = (Flash_Rx_Data[1] == BLE_SETUP_DONE_MAGIC);
+
+  	// Paired phones, and the random number their signatures are made for
+  	pairing_load();
+  	nonce_create();
 
 	// If first boot
-  	if(first_boot){
+  	// (the flags page may also just be damaged: keep settings that are still valid)
+  	if(first_boot && (!settings_load(Flash_Rx_Data))){
 
-  		settings_save(settings_data_default);
+  		settings_store(settings_data_default);
 
   		uint32_t data_last_power[] = {0x00000000};
-  		Flash_Write_Data(FLASH_USER_LAST_POWER_ADDR, (uint32_t *)data_last_power, 1);
+  		lastPower_save(data_last_power[0]);
   	}
 
-  	/* Set up the Microchip RN4870/71 BLE module. The done-flag is only
-  	   persisted after a fully acknowledged setup, so a unit interrupted
+  	if(first_boot){
+  		ble_configured = 0;
+  		boot_page_save();
+  	}
+
+  	/* Set up the Microchip RN4870/71 BLE module, in ST_IDLE. The done-flag is
+  	   only persisted after a fully acknowledged setup, so a unit interrupted
   	   mid-provisioning (power pulled, watchdog) retries on the next boot
   	   instead of staying half-configured forever. */
-  	if(first_boot || !ble_configured){
-  		ble_configured = setup_BLE_module();
-  		if (first_boot || ble_configured){
-  			uint32_t boot_flags[] = {FIRST_BOOT_MAGIC,
-  					ble_configured ? BLE_SETUP_DONE_MAGIC : 0x00000000};
-  			Flash_Write_Data(FLASH_USER_FIRST_START_ADDR, boot_flags, 2);
-  		}
+  	ble_setup_pending = !ble_configured;
+
+  	// Programming mode: the bootloader saw the button held at power-on and
+  	// released again. With an older bootloader: it is held right now.
+  	backup_access_enable();
+  	uint32_t boot_request = (&TAMP->BKP0R)[BKP_BOOT_REQUEST_IDX];
+  	(&TAMP->BKP0R)[BKP_BOOT_REQUEST_IDX] = 0;
+  	if (boot_request == BOOT_REQUEST_MENU || boot_request == BOOT_REQUEST_NONE){
+  		bootloader_generation = 2;
   	}
-
-
-  	// If the button is held at power-on: enter programming mode
-  	if(sensor_values.buttonState){
-  		if (!settings_load(Flash_Rx_Data) || !settings_values_valid(Flash_Rx_Data)){
-  			memcpy(Flash_Rx_Data, settings_data_default, sizeof(settings_data_default));
+  	if(boot_request == BOOT_REQUEST_MENU || (boot_request != BOOT_REQUEST_NONE && sensor_values.buttonState)){
+  		if (!settings_load(Flash_Rx_Data)){
+  			settings_fallback(Flash_Rx_Data);
   		}
   		run_settings_menu();
+  		line_valid = 0; // a command that came in meanwhile is outdated
   	}
 
   	// Read settings at start-up. Invalid CRC (erased, corrupt or pre-CRC
   	// flash content) or out-of-range values restore the defaults.
-  	if (!settings_load(Flash_Rx_Data) || !settings_values_valid(Flash_Rx_Data)){
-  		memcpy(Flash_Rx_Data, settings_data_default, sizeof(settings_data_default));
-  		settings_save(Flash_Rx_Data);
+  	if (!settings_load(Flash_Rx_Data)){
+  		settings_fallback(Flash_Rx_Data);
   	}
+  	settings_store(Flash_Rx_Data); // repairs a damaged or missing copy, else writes nothing
 
   	apply_settings();
 
@@ -1613,7 +1937,9 @@ int main(void)
   		activeState = ST_IDLE;
   	}
 
-  	if(remember_power){
+  	// When started with the button, this happens at that moment. Doing it here
+  	// too would add the "plus one step" twice.
+  	if(immediateStart && remember_power){
   		get_lastPowerSetting();
 	}
 
@@ -1636,14 +1962,59 @@ int main(void)
 	  }
 	  GetSensorData();
 	  health_task();
+	  if (ble_link_changed){
+		  // The new key would go to whoever is connected now. (An update may
+		  // continue after a reconnect: it gives nothing away.)
+		  ble_link_changed = 0;
+		  if (confirm_pending == CONFIRM_PAIR){
+			  confirm_pending = CONFIRM_NONE;
+			  debugPrintln(&huart1, "PAIRERR:CANCEL");
+		  }
+	  }
 	  //Main Switch
 	  switch (activeState) {
             case ST_IDLE: {
+            	if (SOSmode){ // 4 s hold that started with the light on
+            		confirm_pending = CONFIRM_NONE;
+            		activeState = ST_RUN;
+            		SetDAC(powerReduction(90)); // so that the first dot is lit from its start
+            		break;
+            	}
+
                 // Turn off LED
     			SetDAC(0);
     			EnableLedArray(0);
+    			requestedPower = 0;
 
     			shortPress =  0; // ignore shortpresses
+
+    			if (ble_setup_pending && !confirm_pending && !longPress && !sensor_values.buttonState){
+    				if (setup_BLE_module()){
+    					ble_configured = 1;
+    					boot_page_save();
+    				}
+    				// Interrupted by the button: again when the light is off. No
+    				// answer from the module: again at the next start.
+    				ble_setup_pending = ble_setup_aborted;
+    			}
+
+    			// Update or pairing requested over BLE: only the lamp's own button confirms it
+    			if (confirm_pending){
+    				if (physicalShortPress && confirm_pending == CONFIRM_PAIR){
+    					confirm_pending = CONFIRM_NONE;
+    					confirm_requests = 0;
+    					pairing_complete();
+    				}
+    				else if (physicalShortPress){
+    					debugPrintln(&huart1,"OTA confirmed, entering bootloader");
+    					health_save(); // persist before the reset
+    					request_ota_update(); // set the OTA flag and reset; the resident bootloader takes over
+    				}
+    				else if (longPress || HAL_GetTick() - confirm_sinceMillis >= BUTTON_CONFIRM_MS){
+    					debugPrintln(&huart1, (confirm_pending == CONFIRM_PAIR) ? "PAIRERR:CANCEL" : "OTA request cancelled");
+    					confirm_pending = CONFIRM_NONE;
+    				}
+    			}
 
     			//longPress brings Switch to next Case
     			if (longPress){
@@ -1658,74 +2029,68 @@ int main(void)
 	                	arrayIndex = 0;
 	                }
 
-					ramp_LedPower(0, LedPowerArray[arrayIndex], 400);
-					LedPower = LedPowerArray[arrayIndex];
+					ramp_LedPower(LedPowerArray[arrayIndex], 400);
     			}
 
-    			AnimateIdleLED();
+    			if (confirm_pending == CONFIRM_OTA){
+    				SetStatusLED(((HAL_GetTick()/100) & 1) ? 1000 : 0); // rapid blink: press to confirm
+    			}
+    			else if (confirm_pending == CONFIRM_PAIR){
+    				uint32_t phase = (HAL_GetTick()/100) % 8; // double flashes: press to pair
+    				SetStatusLED((phase == 0 || phase == 2) ? 1000 : 0);
+    			}
+    			else{
+    				AnimateIdleLED();
+    			}
 
     			break;
             }
 
             case ST_RUN: {
-        		//Random Blink mode
-				if(LedPowerArray[arrayIndex] == 101){
-					EnableLedArray(0);
-					if(HAL_GetTick() - blink_previousMillis >= blink_Interval){
-						blink_mainLED(next_blink_number, next_pulse_length, 10, 90);
-						blink_Interval = (rand() % 5900)*10 + 1000;
-						blink_previousMillis = HAL_GetTick();
-
-						if(blink_Interval < 32000 && blink_Interval > 30000)
-						{
-							next_blink_number = 1;
-							next_pulse_length = 2000;
-						}
-						else if(blink_Interval < 40000 && blink_Interval > 35000)
-						{
-							next_blink_number = 10;
-							next_pulse_length = 50;
-						}
-
-						else if(blink_Interval < 2000)
-						{
-							next_blink_number = 5;
-							next_pulse_length = 50;
-						}
-					}
-				}
 				// SOS morse code
-				else if(SOSmode){
+				if(SOSmode){
 					if(HAL_GetTick() - SOS_pulse_previousMillis >= SOS_pulse_Interval){
 						EnableLedArray(SOS_morse[SOS_pulse_index]);
-						SetDAC(powerReduction(90));
 						SOS_pulse_index++;
-						if(SOS_pulse_index>39){
+						if(SOS_pulse_index >= sizeof(SOS_morse)){
 							SOS_pulse_index=0;
 						}
 						SOS_pulse_previousMillis = HAL_GetTick();
+					}
+					else if(HAL_GPIO_ReadPin(ENABLE_GPIO_Port, ENABLE_Pin) == GPIO_PIN_SET
+							&& HAL_GetTick() - SOS_pulse_previousMillis >= SOS_VOLTAGE_SETTLE_MS){
+						// Judge the battery only under load. In the pauses it
+						// rebounds, which would hide an empty battery from the
+						// dimming and from the reserve mode debounce.
+						requestedPower = 90;
+						SetDAC(powerReduction(requestedPower));
 					}
 
 				}
         		else{
 					//Set LED Power
 					EnableLedArray(1);
-					LedPower = powerReduction(LedPowerArray[arrayIndex]);
-					SetDAC(LedPower);
+					requestedPower = LedPowerArray[arrayIndex];
+					SetDAC(powerReduction(requestedPower));
 				}
 
     			// Cycle between output power levels in "LedPowerArray"
     			if (shortPress){
     				shortPress=0;
-    				ramp_LedPower(LedPower, LedPowerArray[(arrayIndex+1) % LedPowerArrayLenght], 400);
-	                arrayIndex = (arrayIndex+1) % LedPowerArrayLenght;
+    				if (SOSmode){
+    					// Leave SOS, back to the selected power level
+    					SOSmode = 0;
+    					break;
+    				}
+    				if (LedPowerArrayLenght > 1){
+    					arrayIndex = (arrayIndex+1) % LedPowerArrayLenght;
+    					ramp_LedPower(LedPowerArray[arrayIndex], 400);
 
-
-	                if(remember_power){
-	                	Flash_Tx_Data[0] = arrayIndex;
-	                	Flash_Write_Data(FLASH_USER_LAST_POWER_ADDR, (uint32_t *)Flash_Tx_Data, 1);
-	                	HAL_Delay(10);
-	                }
+    					if(remember_power){
+    						Flash_Tx_Data[0] = arrayIndex;
+    						lastPower_save(arrayIndex);
+    					}
+    				}
     			}
 
     			//Turn off LED if longPress
@@ -1733,7 +2098,7 @@ int main(void)
     				SOSmode = 0;
     				longPress=0;
     				//Dim down to 0
-    				ramp_LedPower(LedPower, 0, 400);
+    				ramp_LedPower(0, 400);
 					LedPower = 0;
     				activeState = ST_IDLE;
     				arrayIndex = 0;
@@ -1741,72 +2106,130 @@ int main(void)
                 break;
             }
         }
+		physicalShortPress = 0; // only meaningful in the pass that detected it
 
 		if (line_valid==1){ // A new line has arrived
 			// line_valid stays set while parsing: the RX interrupt will not
 			// touch line_buffer until it is cleared at the end.
 			debugPrintTRIO(&huart2,"RESPONCE: ", line_buffer, "\n"); // echo received line
 
-			if (strstr(line_buffer, "__OTA__") != NULL){
-				debugPrintln(&huart1,"Received OTA Request, entering bootloader");
-				health_save(); // persist before the reset
-				request_ota_update(); // set the OTA flag and reset; the resident bootloader takes over
+			// A signed line holds one command, checked as a whole. A bad
+			// signature must not fall through to the unsigned commands.
+			const char *cmd = line_buffer;
+			AuthResult auth = auth_check_line(line_buffer, &cmd);
+
+			if (auth == AUTH_BAD){
+				debugPrintln(&huart1, "AUTHERR:SIG");
 			}
 
-			else if (strstr(line_buffer, "__LONGPRESS__") != NULL){
+			else if (strstr(cmd, "__OTA__") != NULL){
+				if (activeState == ST_RUN){
+					// Never go dark on a rider because of a radio message
+					debugPrintln(&huart1,"OTA refused: turn the light off first");
+				}
+				else if (confirm_pending == CONFIRM_PAIR){
+					// The button press must mean what the user was told it means
+					debugPrintln(&huart1,"OTA refused: pairing in progress");
+				}
+				else if (!confirm_start(CONFIRM_OTA)){
+					debugPrintln(&huart1,"OTA refused: too many requests, unplug the lamp or wait 10 min");
+				}
+				else{
+					debugPrintln(&huart1,"Received OTA Request, press the lamp button to confirm");
+				}
+			}
+
+			else if (strstr(cmd, "__PAIR__:") != NULL){
+				uint32_t id = auth_parse_id(strstr(cmd, "__PAIR__:") + 9);
+				if (id == 0){
+					debugPrintln(&huart1, "PAIRERR:ID");
+				}
+				else if (activeState == ST_RUN){
+					debugPrintln(&huart1, "PAIRERR:LIGHT");
+				}
+				else if (confirm_pending == CONFIRM_OTA || (confirm_pending == CONFIRM_PAIR && id != pair_id)){
+					debugPrintln(&huart1, "PAIRERR:BUSY");
+				}
+				else if (!confirm_start(CONFIRM_PAIR)){
+					debugPrintln(&huart1, "PAIRERR:WAIT");
+				}
+				else{
+					pair_id = id;
+					debugPrintln(&huart1, "PAIR:PRESS");
+				}
+			}
+
+			else if (strstr(cmd, "__AUTH__:") != NULL){
+				char reply[AUTH_REPLY_MAX];
+				if (!auth_has_nonce()){
+					nonce_create();
+				}
+				auth_reply_status(reply, auth_parse_id(strstr(cmd, "__AUTH__:") + 9), bootloader_generation);
+				debugPrintln(&huart1, reply);
+			}
+
+			else if (auth != AUTH_OK && (strstr(cmd, "__LONGPRESS__") != NULL || strstr(cmd, "__SHORTPRESS__") != NULL)){
+				debugPrintln(&huart1, "AUTHERR:PAIR");
+			}
+
+			else if (strstr(cmd, "__LONGPRESS__") != NULL){
 				debugPrintln(&huart1,"Received LONG Press Request");
 				longPress = 1;
 			}
 
-			else if (strstr(line_buffer, "__SHORTPRESS__") != NULL){
+			else if (strstr(cmd, "__SHORTPRESS__") != NULL){
 				debugPrintln(&huart1,"Received SHORT Press Request");
 				shortPress = 1;
 			}
 
-			else if (strstr(line_buffer, "__VERSION__") != NULL){
+			else if (strstr(cmd, "__VERSION__") != NULL){
 		  		snprintf(buffer, sizeof(buffer), "AxxBeam Version: %u.%u", major_version, minor_version);
 		  		debugPrintln(&huart1, buffer);
 			}
 
-			else if (strstr(line_buffer, "__GETSET__") != NULL){
+			else if (strstr(cmd, "__GETSET__") != NULL){
 		  		snprintf(buffer, sizeof(buffer), "SETTINGS:%lu,%lu,%lu,%lu,%lu,%lu",
 		  			Flash_Rx_Data[0], Flash_Rx_Data[1], Flash_Rx_Data[2],
 		  			Flash_Rx_Data[3], Flash_Rx_Data[4], Flash_Rx_Data[5]);
 		  		debugPrintln(&huart1, buffer);
 			}
 
-			else if (strstr(line_buffer, "__SET__:") != NULL){
+			else if (strstr(cmd, "__SET__:") != NULL){
 				// Settings write from the app. Nothing is changed unless the
 				// values parse, are in range, and survive a save + read-back
 				// from flash; the reply always reflects what flash now holds.
 				// strstr like the other commands: leading garbage (e.g. bytes
 				// lost while a flash erase stalled the CPU) is tolerated.
 				uint32_t new_settings[SETTINGS_WORDS];
-				if (!settings_parse_list(strstr(line_buffer, "__SET__:") + 8, new_settings)){
+				if (auth != AUTH_OK){
+					debugPrintln(&huart1, "SETERR:PAIR");
+				}
+				else if (!settings_parse_list(strstr(cmd, "__SET__:") + 8, new_settings)){
 					debugPrintln(&huart1, "SETERR:PARSE");
 				}
 				else if (!settings_values_valid(new_settings)){
 					debugPrintln(&huart1, "SETERR:RANGE");
 				}
 				else{
-					settings_save(new_settings);
-					if (settings_load(Flash_Rx_Data)){
-						apply_settings();
+					uint8_t saved = settings_store(new_settings);
+					if (!settings_load(Flash_Rx_Data)){
+						// Nothing valid in flash any more: restore a sane state
+						settings_fallback(Flash_Rx_Data);
+					}
+					apply_settings();
+					if (saved){
 						snprintf(buffer, sizeof(buffer), "SETOK:%lu,%lu,%lu,%lu,%lu,%lu",
 							Flash_Rx_Data[0], Flash_Rx_Data[1], Flash_Rx_Data[2],
 							Flash_Rx_Data[3], Flash_Rx_Data[4], Flash_Rx_Data[5]);
 						debugPrintln(&huart1, buffer);
 					}
 					else{
-						// Read-back CRC failed: restore a sane state from defaults
-						memcpy(Flash_Rx_Data, settings_data_default, sizeof(settings_data_default));
-						apply_settings();
 						debugPrintln(&huart1, "SETERR:SAVE");
 					}
 				}
 			}
 
-			else if (strstr(line_buffer, "__HEALTH__") != NULL){
+			else if (strstr(cmd, "__HEALTH__") != NULL){
 				char health_buffer[96];
 				snprintf(health_buffer, sizeof(health_buffer),
 					"Boots:%lu On:%luh%02lum MaxT:%ld.%ldC MinV:%lu.%02luV ThermDim:%lu LowVolt:%lu",
@@ -1821,43 +2244,16 @@ int main(void)
 			line_valid = 0; // done with line_buffer, release it to the RX interrupt
 		}
 		if(HAL_GetTick() - status_previousMillis >= status_Interval){
-			memset(&buffer, '\0', sizeof(buffer));
-			snprintf(buffer, sizeof(buffer), "T:%3.1f V:%3.1f P:%3.1f C:%3.1f", sensor_values.pcbTemperature, sensor_values.batteryVoltage, LedPower, sensor_values.esitmatedBusCurrent);
-			debugPrintln(&huart1,buffer);
+			debugPrintTenths(&huart1, "T:", sensor_values.pcbTemperature);
+			debugPrintTenths(&huart1, " V:", sensor_values.batteryVoltage);
+			debugPrintTenths(&huart1, " P:", LedPower);
+			debugPrintTenths(&huart1, " C:", sensor_values.esitmatedBusCurrent);
+			debugPrintln(&huart1, "");
 			status_previousMillis = HAL_GetTick();
 		}
 
-		/* Send debug information */
-		if(1==1){//flash_values.serial_debug_print == 1){
-			if(HAL_GetTick() - previous_millis_debug >= interval_debug){
-				/*UART_packet_length = 9*sizeof(float);
-				pack_frame_start(UART_transmit_buffer, &UART_packet_index, UART_packet_length);
-				pack_float(UART_transmit_buffer, &UART_packet_index, (float)3.33);
-				pack_float(UART_transmit_buffer, &UART_packet_index, (float)3.33);
-				pack_float(UART_transmit_buffer, &UART_packet_index, (float)3.33);
-				pack_float(UART_transmit_buffer, &UART_packet_index, (float)3.33);
-				pack_float(UART_transmit_buffer, &UART_packet_index, (float)3.33);
-				pack_float(UART_transmit_buffer, &UART_packet_index, (float)3.33);
-				pack_float(UART_transmit_buffer, &UART_packet_index, (float)3.33);
-				pack_float(UART_transmit_buffer, &UART_packet_index, (float)3.33);
-				pack_float(UART_transmit_buffer, &UART_packet_index, (float)3.33);
-
-				HAL_UART_Transmit_DMA(&huart2,(uint8_t*)UART_transmit_buffer, UART_packet_length+2); // Add two for starting bit and packet length
-				*/
-
-
-				float values[3];
-
-				values[0] = sensor_values.pcbTemperature;
-				values[1] = sensor_values.busVoltage;
-				values[2] = LedPower;
-
-
-				//HAL_UART_Transmit_DMA(&huart2, (uint8_t*)values, sizeof(values));
-
-				previous_millis_debug = HAL_GetTick();
-			}
-		}
+		// Nothing left to do until the next interrupt; the SysTick comes every 1 ms
+		__WFI();
 
     /* USER CODE END WHILE */
 

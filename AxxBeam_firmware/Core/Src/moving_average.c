@@ -8,7 +8,7 @@
   */
 void Moving_Average_Init(FilterTypeDef* filter_struct, uint32_t window_length)
 {
-	filter_struct->WindowLength = window_length;
+	filter_struct->WindowLength = (window_length <= Max_WindowLength) ? window_length : Max_WindowLength;
 
 	filter_struct->Sum = 0;
 	filter_struct->WindowPointer = 0;

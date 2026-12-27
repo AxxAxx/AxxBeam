@@ -25,7 +25,11 @@
 #define OTA_PROTOCOL_H
 
 #define OTA_SOF              0x7E
-#define OTA_PROTO_VERSION    1
+/* Reported in HELLO. 1 = bootloaders shipped with firmware 4.3-4.5; those from
+ * 4.3 and 4.4 cannot write the valid-marker, so an OTA started on them can never
+ * complete. 2 = fixed bootloader (firmware 4.6 and later). The wire format is
+ * unchanged. */
+#define OTA_PROTO_VERSION    2
 
 /* Chunk sizing. DATA payload = 4-byte offset + up to OTA_MAX_CHUNK data bytes.
  * Chunk kept small (<= RN4871 128-byte buffer) for reliable BLE transfer. */

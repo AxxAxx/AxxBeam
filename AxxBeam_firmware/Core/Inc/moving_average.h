@@ -5,7 +5,7 @@
 #include "stdint.h"
 
 /* Definitions ---------------------------------------------------------------*/
-#define Max_WindowLength 200
+#define Max_WindowLength 20
 
 /* TypeDefs ------------------------------------------------------------------*/
 typedef struct{
