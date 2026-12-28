@@ -42,7 +42,7 @@ C_SOURCES   = Core/Src/bl_main.c \
   $(wildcard $(APP_DIR)/Drivers/STM32G4xx_HAL_Driver/Src/*.c)
 ASM_SOURCES = $(APP_DIR)/Core/Startup/startup_stm32g431kbux.s
 
-CFLAGS  = $(MCU) $(C_DEFS) $(C_INCLUDES) $(OPT) -Wall -fdata-sections -ffunction-sections \
+CFLAGS  = -MMD -MP $(MCU) $(C_DEFS) $(C_INCLUDES) $(OPT) -Wall -fdata-sections -ffunction-sections \
           -std=gnu11 --specs=nano.specs
 LDFLAGS = $(MCU) --specs=nano.specs --specs=nosys.specs -T$(LDSCRIPT) \
           -Wl,-Map=$(BUILD_DIR)/$(TARGET).map,--cref -Wl,--gc-sections -static \
@@ -75,6 +75,9 @@ size: $(BUILD_DIR)/$(TARGET).elf
 
 $(BUILD_DIR):
 	mkdir $(BUILD_DIR)
+
+# rebuild when a header changes
+-include $(wildcard $(BUILD_DIR)/*.d)
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -157,6 +157,7 @@
 #include "TMP1075.h"
 #include "flash.h"
 #include "ble_auth.h"
+#include "../../../AxxBeam_bootloader/bl_layout.h" // hand-off to and from the bootloader
 
 /* USER CODE END Includes */
 
@@ -173,21 +174,6 @@
  * BLE setup, settings menu, main loop). Cannot be stopped once started. */
 #define WATCHDOG_KICK() (IWDG->KR = 0x0000AAAAU)
 
-/* Hand-off to the resident AxxBeam bootloader (flash pages 0-7) for an OTA
- * update. On __OTA__ the app writes this magic to backup register 0 and resets;
- * the bootloader, which runs first on every boot, sees it and enters OTA-receive
- * mode. Backup register 1 is a boot-attempt counter the bootloader uses to trap
- * a boot-looping image; the app clears it once it is running. These values MUST
- * match AxxBeam_bootloader/bl_layout.h. */
-#define OTA_REQUEST_MAGIC     0x07A00007U
-#define BKP_BOOT_ATTEMPTS_IDX 1U
-/* Written by the bootloader on every boot. MENU: the button was held at power-on
- * and released again, open the settings menu. NONE: normal start. Anything else:
- * a bootloader older than 4.6, which does not know this register. */
-#define BKP_BOOT_REQUEST_IDX  2U
-#define BOOT_REQUEST_MENU     0x3E9B0001U
-#define BOOT_REQUEST_NONE     0x3E9B0000U
-
 /* __OTA__ and __PAIR__ must be confirmed with the lamp's own button. The
  * app sends its last PING ~15.5 s after __OTA__; leave time for the reset and
  * the bootloader's image check. */
@@ -201,10 +187,6 @@
 /* SOS: how long an element must have been lit before the battery voltage is a
  * loaded reading (the voltage moving average spans ~15 ms). */
 #define SOS_VOLTAGE_SETTLE_MS 50U
-
-/* The application is linked to start at flash page 8; the bootloader occupies
- * pages 0-7. Must match the application linker script and bl_layout.h. */
-#define APP_BASE_ADDR         0x08004000U
 
 /* Thermal regulation: PI controller that computes a power ceiling holding
  * the PCB temperature at maxTemp. Below maxTemp the ceiling saturates at
@@ -373,7 +355,6 @@ uint8_t remember_power_plus_one = 0;
 uint8_t idle_blink_mode = 0;
 uint8_t sos_enabled = 1;
 uint32_t Flash_Rx_Data[6];
-uint32_t Flash_Tx_Data[6];
 
 
 static const uint16_t statusLedArr_pulse[230] = {0,26,52,78,105,131,157,184,210,236,263,289,315,342,368,394,421,447,473,
@@ -519,6 +500,7 @@ static const SettingsMenuDef settings_menus[SETTINGS_MENU_COUNT] = {
 
 #define ADC1_BUF_LEN 80
 uint16_t adc1_buf[ADC1_BUF_LEN];
+volatile uint8_t adc_stopped = 0;        // no new button and voltage readings
 
 struct sensor_values_struct {
 	float pcbTemperature;
@@ -625,7 +607,7 @@ void request_ota_update(void){
  * but broken image) is still distinguishable from a normal restart. */
 void clear_boot_attempts(void){
 	backup_access_enable();
-	(&TAMP->BKP0R)[BKP_BOOT_ATTEMPTS_IDX] = 0;
+	(&TAMP->BKP0R)[BKP_BOOT_ATTEMPTS] = 0;
 }
 
 /* ------------------------- Pairing -------------------------- */
@@ -1305,7 +1287,26 @@ void get_BusAndBatteryVoltage(){
 	sensor_values.batteryVoltage = sensor_values.busVoltage + sensor_values.esitmatedBusCurrent*0.06f;
 }
 
+/* (Re)start the endless button and voltage conversions */
+void adc_start(void){
+	HAL_ADC_Stop_DMA(&hadc1);
+	adc_stopped = 0;
+	if (HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc1_buf, ADC1_BUF_LEN) != HAL_OK){
+		adc_stopped = 1;
+	}
+	__HAL_DMA_DISABLE_IT(&hdma_adc1, DMA_IT_HT | DMA_IT_TC); // 1500 useless wake-ups per second
+}
+
+/* The ADC stops after an overrun or DMA error. The button and the voltage would
+ * keep their last value for good, so get_HallButtonState starts it again. */
+void HAL_ADC_ErrorCallback(ADC_HandleTypeDef *hadc){
+	adc_stopped = 1;
+}
+
 void get_HallButtonState(){
+	if (adc_stopped){
+		adc_start();
+	}
 	//Index 0 is Hall Button state
 	float button = Moving_Average_Compute(get_mean_ADC_reading(0), &button_filterStruct);
 	if (button < 2000){
@@ -1553,17 +1554,13 @@ void AnimateIdleLED(){
 }
 
 void get_lastPowerSetting(){
-	Flash_Read_Data(FLASH_USER_LAST_POWER_ADDR, Flash_Tx_Data, 1);
-	arrayIndex = Flash_Tx_Data[0];
-	if(arrayIndex >= LedPowerArrayLenght){
-		// Saved index is not valid for the currently configured power modes
-		// (e.g. the power mode setting was changed to a shorter list)
-		arrayIndex = 0;
-	}
+	uint32_t saved;
+	Flash_Read_Data(FLASH_USER_LAST_POWER_ADDR, &saved, 1);
+	// Never saved, or the power mode setting was changed to a shorter list
+	arrayIndex = (saved < LedPowerArrayLenght) ? saved : 0;
 	if(remember_power_plus_one){
 		arrayIndex = (arrayIndex + 1) % LedPowerArrayLenght;
-		if (Flash_Tx_Data[0] != arrayIndex){
-			Flash_Tx_Data[0] = arrayIndex;
+		if (saved != arrayIndex){
 			lastPower_save(arrayIndex);
 		}
 	}
@@ -1638,11 +1635,6 @@ void debugPrintTenths(UART_HandleTypeDef *huart, char label[], float value){
 	long tenths = (long)(value*10.0f + (value < 0 ? -0.5f : 0.5f));
 	snprintf(text, sizeof(text), "%s%s%ld.%ld", label, tenths < 0 ? "-" : "", labs(tenths)/10, labs(tenths)%10);
 	debugPrint(huart, text);
-}
-
-void debugPrintDUO(UART_HandleTypeDef *huart, char _out1[], char _out2[]) {
-	debugPrint(huart, _out1);
-	debugPrint(huart, _out2);
 }
 
 void debugPrintTRIO(UART_HandleTypeDef *huart, char _out1[], char _out2[], char _out3[]) {
@@ -1747,7 +1739,7 @@ int BLE_enter_command_mode(){
 	if (!BLE_delay(200)){
 		return 0;
 	}
-	debugPrintDUO(&huart2, "SEND: ", "$$$\r\n");
+	debugPrint(&huart2, "SEND: $$$\r\n");
 	debugPrint(&huart1, "$$$");
 	return BLE_wait_for("CMD>", 1000);
 }
@@ -1819,7 +1811,7 @@ int main(void)
   /* Relocate the vector table: the application runs from 0x08004000, above the
      bootloader. The bootloader sets this before jumping, but set it here too so
      the application is correct independently of how it was entered. */
-  SCB->VTOR = APP_BASE_ADDR;
+  SCB->VTOR = APP_BASE;
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -1828,7 +1820,7 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
-
+  watchdog_start(); // first, so that a failure in the set-up below ends in a restart
   /* USER CODE END Init */
 
   /* Configure the system clock */
@@ -1850,13 +1842,8 @@ int main(void)
   MX_I2C2_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
-	/* The resident bootloader (flash pages 0-7) now owns early boot and OTA
-	   entry; the application no longer jumps to any bootloader itself. */
-	watchdog_start();
-
 	HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED);
-	HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc1_buf, ADC1_BUF_LEN);//Start ADC DMA
-	__HAL_DMA_DISABLE_IT(&hdma_adc1, DMA_IT_HT | DMA_IT_TC); // 1500 useless wake-ups per second
+	adc_start();
 	HAL_TIM_Base_Start(&htim3);//Start Indicator LED Timer
 	HAL_TIM_PWM_Start(&htim3,TIM_CHANNEL_2); //Start Indicator LED Pwm signal
 	HAL_OPAMP_Start(&hopamp1);//Start OPAMP
@@ -1884,17 +1871,11 @@ int main(void)
   	pairing_load();
   	nonce_create();
 
-	// If first boot
-  	// (the flags page may also just be damaged: keep settings that are still valid)
-  	if(first_boot && (!settings_load(Flash_Rx_Data))){
-
-  		settings_store(settings_data_default);
-
-  		uint32_t data_last_power[] = {0x00000000};
-  		lastPower_save(data_last_power[0]);
-  	}
-
   	if(first_boot){
+  		// The flags page may also just be damaged: keep settings that are still valid
+  		if (!settings_load(Flash_Rx_Data)){
+  			settings_store(settings_data_default);
+  		}
   		ble_configured = 0;
   		boot_page_save();
   	}
@@ -1908,8 +1889,8 @@ int main(void)
   	// Programming mode: the bootloader saw the button held at power-on and
   	// released again. With an older bootloader: it is held right now.
   	backup_access_enable();
-  	uint32_t boot_request = (&TAMP->BKP0R)[BKP_BOOT_REQUEST_IDX];
-  	(&TAMP->BKP0R)[BKP_BOOT_REQUEST_IDX] = 0;
+  	uint32_t boot_request = (&TAMP->BKP0R)[BKP_BOOT_REQUEST];
+  	(&TAMP->BKP0R)[BKP_BOOT_REQUEST] = 0;
   	if (boot_request == BOOT_REQUEST_MENU || boot_request == BOOT_REQUEST_NONE){
   		bootloader_generation = 2;
   	}
@@ -2087,7 +2068,6 @@ int main(void)
     					ramp_LedPower(LedPowerArray[arrayIndex], 400);
 
     					if(remember_power){
-    						Flash_Tx_Data[0] = arrayIndex;
     						lastPower_save(arrayIndex);
     					}
     				}

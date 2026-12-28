@@ -489,7 +489,7 @@ static int rx_byte(uint8_t *b, uint32_t timeout_ms) {
 }
 
 /*
- * Receive one framed packet. Returns 1 with *type/*plen/rx_buf filled on a
+ * Receive one framed packet. Returns 1 with type, plen and rx_buf filled on a
  * CRC-valid frame; 0 on timeout or malformed input (caller loops → resync).
  * While hunting for SOF, non-SOF bytes are discarded, which filters the
  * RN4871's inline "%...%" status strings.
